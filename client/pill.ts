@@ -1,12 +1,18 @@
 import type { PluginButtonRegistration, PluginClientContext } from "@getpaseo/plugin/client";
-import { listTasksRpc } from "../shared/contracts";
+import { listTasksRpc, tasksSubscription, type ScheduledTask } from "../shared/contracts";
 import { getI18n } from "../shared/i18n";
 import { SchedulePopover } from "./popover";
 
 type Agent = Awaited<ReturnType<PluginClientContext["paseo"]["agents"]["list"]>>["entries"][number]["agent"];
 
+interface PillEntry {
+  registration: PluginButtonRegistration;
+  /** Last label drawn on the pill; only push an update when it changes. */
+  label: string;
+}
+
 export function contributeComposerPills(client: PluginClientContext) {
-  const pills = new Map<string, { registration: PluginButtonRegistration; dispose: () => void }>();
+  const pills = new Map<string, PillEntry>();
   const lifetime = new AbortController();
 
   const register = (agent: Agent) => {
@@ -28,56 +34,83 @@ export function contributeComposerPills(client: PluginClientContext) {
       },
     });
 
-    let disposed = false;
+    pills.set(agent.id, { registration: pill, label: dict.pillLabel });
+  };
 
-    // Poll task count and update pill label: "Schedule" -> "Schedule(n)" when n > 0.
-    const refresh = async () => {
+  const remove = (agentId: string) => {
+    const entry = pills.get(agentId);
+    if (!entry) return;
+    pills.delete(agentId);
+    entry.registration.remove();
+  };
+
+  const removeAll = () => {
+    for (const entry of pills.values()) entry.registration.remove();
+    pills.clear();
+  };
+
+  // One shared update drives every pill label: "Schedule" -> "Schedule(n)" when n > 0.
+  const applyCounts = (tasks: ScheduledTask[]) => {
+    if (lifetime.signal.aborted || pills.size === 0) return;
+    const dict = getI18n();
+    const counts = new Map<string, number>();
+    for (const task of tasks) {
+      counts.set(task.agentId, (counts.get(task.agentId) ?? 0) + 1);
+    }
+    for (const [agentId, entry] of pills) {
+      const count = counts.get(agentId) ?? 0;
+      const label = count > 0 ? dict.pillLabelWithCount(count) : dict.pillLabel;
+      if (label !== entry.label) {
+        entry.label = label;
+        entry.registration.update({ label });
+      }
+    }
+  };
+
+  // Fallback for apps without client.subscribe: one shared poll for ALL agents
+  // (a single RPC), not the old per-agent 3s timers.
+  let stopPolling: (() => void) | null = null;
+  const startPolling = () => {
+    if (stopPolling || lifetime.signal.aborted) return;
+    const poll = async () => {
       try {
-        const tasks = await client.rpc(listTasksRpc, { agentId: agent.id });
-        if (disposed || lifetime.signal.aborted) return;
-        const currentDict = getI18n();
-        pill.update({
-          label: tasks.length > 0 ? currentDict.pillLabelWithCount(tasks.length) : currentDict.pillLabel,
-        });
+        applyCounts(await client.rpc(listTasksRpc, {}));
       } catch {
         // Ignore transient RPC errors (server not ready, agent removed, etc.).
       }
     };
-
-    void refresh();
-    const timer = setInterval(() => {
-      void refresh();
-    }, 3000);
-    // Unref the timer in Node-like runtimes so it never keeps the process alive.
+    void poll();
+    const timer = setInterval(() => void poll(), 15000);
     (timer as unknown as { unref?: () => void }).unref?.();
+    stopPolling = () => clearInterval(timer);
+  };
 
-    pills.set(agent.id, {
-      registration: pill,
-      dispose: () => {
-        disposed = true;
-        clearInterval(timer);
-        pill.remove();
-      },
+  if (typeof client.subscribe === "function") {
+    const handle = client.subscribe(tasksSubscription, {}, applyCounts, {
+      signal: lifetime.signal,
     });
-  };
-
-  const remove = (agentId: string) => {
-    pills.get(agentId)?.dispose();
-    pills.delete(agentId);
-  };
-
-  const removeAll = () => {
-    for (const entry of pills.values()) entry.dispose();
-    pills.clear();
-  };
+    // Older daemons may refuse the subscription; fall back to the shared poll.
+    handle.ready.catch(() => {
+      if (!lifetime.signal.aborted) startPolling();
+    });
+  } else {
+    startPolling();
+  }
 
   void client.paseo.agents
     .list({ subscribe: {}, signal: lifetime.signal })
     .then(({ subscription }) => {
       subscription.subscribe({
+        // Diff instead of tear-down: keep existing pills, add new agents, drop gone ones.
         snapshot: ({ entries }) => {
-          removeAll();
-          for (const { agent } of entries) register(agent);
+          const seen = new Set<string>();
+          for (const { agent } of entries) {
+            seen.add(agent.id);
+            register(agent);
+          }
+          for (const agentId of [...pills.keys()]) {
+            if (!seen.has(agentId)) remove(agentId);
+          }
         },
         update: (message) => {
           if (message.type !== "agent_update") return;
@@ -99,6 +132,7 @@ export function contributeComposerPills(client: PluginClientContext) {
 
   return () => {
     lifetime.abort();
+    stopPolling?.();
     removeAll();
   };
 }
