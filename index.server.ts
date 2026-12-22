@@ -1,31 +1,53 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { cancelTaskRpc, createTaskRpc, listTasksRpc } from "./shared/contracts";
+import { cancelTaskRpc, createTaskRpc, listTasksRpc, tasksSubscription } from "./shared/contracts";
 import { TaskScheduler } from "./server/scheduler";
 
 export default function contribute(server: PluginServerContext) {
   const scheduler = new TaskScheduler();
 
-  // 1. 初始化并自动恢复尚未完成的定时任务
-  scheduler.init().catch((err) => {
+  // 1. Initialize and auto-recover unfinished scheduled tasks.
+  const ready = scheduler.init().catch((err) => {
     console.error("[paseo-schedule-submit] Error during scheduler initialization:", err);
   });
 
-  // 2. 监听 Agent 归档事件，自动清理该 Agent 的内存定时器与磁盘持久化数据
-  const unsubArchived = server.on("agent.archived", async (event, context) => {
-    scheduler.setPaseoClient(context.paseo);
-    await scheduler.archiveAgent(event.agent.id);
+  // 2. Capture the Paseo client as early as possible via lifecycle hooks;
+  // clean up timers plus persisted data when an agent is archived.
+  const unsubArchived = server.addHook("agent.archive.after", async ({ agent }, { paseo }) => {
+    scheduler.setPaseoClient(paseo);
+    await scheduler.archiveAgent(agent.id);
   });
 
-  // 3. 在生命周期中尽早捕获并更新 Paseo 客户端实例
-  const unsubCreated = server.on("agent.created", (_event, context) => {
-    scheduler.setPaseoClient(context.paseo);
+  const unsubCreated = server.addHook("agent.create.after", async (_payload, { paseo }) => {
+    scheduler.setPaseoClient(paseo);
   });
 
-  const unsubTurnStarted = server.on("agent.turn_started", (_event, context) => {
-    scheduler.setPaseoClient(context.paseo);
+  const unsubTurnStarted = server.addHook("agent.turn.before", async (_payload, { paseo }) => {
+    scheduler.setPaseoClient(paseo);
   });
 
-  // 4. RPC 路由
+  // 3. Push the task list to clients instead of letting them poll every few
+  // seconds: emit the current list on subscribe, then on every change.
+  server.handle(tasksSubscription, async ({ agentId }, { push }) => {
+    const emit = async () => {
+      try {
+        await push(scheduler.list(agentId));
+      } catch {
+        // Events pushed after the subscriber released are dropped by Paseo.
+      }
+    };
+    await ready; // Recover persisted tasks before the first emit, if init is still in flight.
+    // Register before the first emit: a mutation landing during the emit would
+    // otherwise notify an empty listener set and be missed until the next change.
+    const unsubscribe = scheduler.subscribeTasksChange((changedAgentId) => {
+      if (!agentId || changedAgentId === agentId) {
+        void emit();
+      }
+    });
+    await emit();
+    return unsubscribe;
+  });
+
+  // 4. RPC routes
   server.handle(createTaskRpc, async ({ agentId, workspaceId, delayOrTime, content }, context) => {
     console.log(`[paseo-schedule-submit] RPC createTask received: agentId=${agentId}, workspaceId=${workspaceId}, delayOrTime=${delayOrTime}`);
     scheduler.setPaseoClient(context.paseo);

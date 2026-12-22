@@ -1,4 +1,4 @@
-import { defineRpc } from "@getpaseo/plugin";
+import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 
 export const scheduledTaskSchema = z.object({
@@ -43,4 +43,13 @@ export const cancelTaskRpc = defineRpc({
   output: z.object({
     success: z.boolean(),
   }),
+});
+
+// Push the scheduled-task list to clients so they never poll.
+export const tasksSubscription = defineSubscription({
+  name: "schedule.tasks.subscribe",
+  input: z.object({
+    agentId: z.string().optional(),
+  }),
+  event: z.array(scheduledTaskSchema),
 });

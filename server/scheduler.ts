@@ -26,7 +26,21 @@ export class TaskScheduler {
   private agentsDir: string;
   private gracePeriodMs: number;
   private customWorkspaceLabelSetter?: (workspaceId: string, assigned: boolean) => Promise<void> | void;
-  public onTasksChange?: (agentId?: string) => void;
+  private readonly taskChangeListeners = new Set<(agentId?: string) => void>();
+
+  /** Notifies every tasks-change subscriber; returns an unsubscribe function. */
+  subscribeTasksChange(listener: (agentId?: string) => void): () => void {
+    this.taskChangeListeners.add(listener);
+    return () => {
+      this.taskChangeListeners.delete(listener);
+    };
+  }
+
+  private notifyTasksChange(agentId?: string): void {
+    for (const listener of this.taskChangeListeners) {
+      listener(agentId);
+    }
+  }
 
   constructor(options?: TaskSchedulerOptions) {
     const paseoHome = process.env.PASEO_HOME || path.join(os.homedir(), ".paseo");
@@ -118,7 +132,7 @@ export class TaskScheduler {
     const timer = setTimeout(async () => {
       this.jobs.delete(task.id);
       await this.persistAgentTasks(task.agentId);
-      this.onTasksChange?.(task.agentId);
+      this.notifyTasksChange(task.agentId);
       if (task.workspaceId) {
         await this.updateWorkspaceLabel(task.workspaceId);
       }
@@ -212,7 +226,7 @@ export class TaskScheduler {
       }
     }
 
-    this.onTasksChange?.(agentId);
+    this.notifyTasksChange(agentId);
     for (const wsId of affectedWorkspaces) {
       await this.updateWorkspaceLabel(wsId);
     }
@@ -252,7 +266,7 @@ export class TaskScheduler {
 
     this.scheduleJob(task, parsed.delayMs);
     await this.persistAgentTasks(agentId);
-    this.onTasksChange?.(agentId);
+    this.notifyTasksChange(agentId);
 
     if (resolvedWorkspaceId) {
       await this.updateWorkspaceLabel(resolvedWorkspaceId);
@@ -288,7 +302,7 @@ export class TaskScheduler {
     if (!cancelledTask) return false;
 
     await this.persistAgentTasks(cancelledTask.agentId);
-    this.onTasksChange?.(cancelledTask.agentId);
+    this.notifyTasksChange(cancelledTask.agentId);
 
     if (cancelledTask.workspaceId) {
       await this.updateWorkspaceLabel(cancelledTask.workspaceId);
