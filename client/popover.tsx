@@ -114,8 +114,7 @@ export function SchedulePopover({ theme, layout, close, ...target }: PluginButto
   const [delayInput, setDelayInput] = useState("");
   const [content, setContent] = useState("");
 
-  // 2. The daemon pushes the task list on subscribe and on every change
-  // (create, cancel, trigger, archive) — no polling, no refetch timers.
+  // 2. The daemon pushes the task list on subscribe and on every change.
   const [tasks, setTasks] = useState<ScheduledTask[]>([]);
   useSubscription(tasksSubscription, { agentId }, setTasks);
 
@@ -204,9 +203,7 @@ export function SchedulePopover({ theme, layout, close, ...target }: PluginButto
         </Pressable>
       </View>
 
-      {/* One scroll layout works identically in desktop popovers and mobile
-          bottom sheets; the task list renders inline so nothing nests a second
-          scroll view inside the sheet. */}
+      {/* One scroll layout works identically in desktop popovers and mobile bottom sheets. */}
       <ScrollView
         style={{ flex: 1, minHeight: 0 }}
         keyboardShouldPersistTaps="handled"

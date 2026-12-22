@@ -38,11 +38,7 @@ export class TaskScheduler {
 
   private notifyTasksChange(agentId?: string): void {
     for (const listener of this.taskChangeListeners) {
-      try {
-        listener(agentId);
-      } catch (err) {
-        console.error("[paseo-schedule-submit] Task change listener failed:", err);
-      }
+      listener(agentId);
     }
   }
 

@@ -1,5 +1,5 @@
 import type { PluginButtonRegistration, PluginClientContext } from "@getpaseo/plugin/client";
-import { listTasksRpc, tasksSubscription, type ScheduledTask } from "../shared/contracts";
+import { tasksSubscription, type ScheduledTask } from "../shared/contracts";
 import { getI18n } from "../shared/i18n";
 import { SchedulePopover } from "./popover";
 
@@ -70,35 +70,10 @@ export function contributeComposerPills(client: PluginClientContext) {
     }
   };
 
-  // Fallback for apps without client.subscribe: one shared poll for ALL agents
-  // (a single RPC), not the old per-agent 3s timers.
-  let stopPolling: (() => void) | null = null;
-  const startPolling = () => {
-    if (stopPolling || lifetime.signal.aborted) return;
-    const poll = async () => {
-      try {
-        applyCounts(await client.rpc(listTasksRpc, {}));
-      } catch {
-        // Ignore transient RPC errors (server not ready, agent removed, etc.).
-      }
-    };
-    void poll();
-    const timer = setInterval(() => void poll(), 15000);
-    (timer as unknown as { unref?: () => void }).unref?.();
-    stopPolling = () => clearInterval(timer);
-  };
-
-  if (typeof client.subscribe === "function") {
-    const handle = client.subscribe(tasksSubscription, {}, applyCounts, {
-      signal: lifetime.signal,
-    });
-    // Older daemons may refuse the subscription; fall back to the shared poll.
-    handle.ready.catch(() => {
-      if (!lifetime.signal.aborted) startPolling();
-    });
-  } else {
-    startPolling();
-  }
+  // One shared push subscription for ALL agents.
+  client.subscribe(tasksSubscription, {}, applyCounts, {
+    signal: lifetime.signal,
+  });
 
   void client.paseo.agents
     .list({ subscribe: {}, signal: lifetime.signal })
@@ -135,7 +110,6 @@ export function contributeComposerPills(client: PluginClientContext) {
 
   return () => {
     lifetime.abort();
-    stopPolling?.();
     removeAll();
   };
 }

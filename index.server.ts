@@ -10,9 +10,8 @@ export default function contribute(server: PluginServerContext) {
     console.error("[paseo-schedule-submit] Error during scheduler initialization:", err);
   });
 
-  // 2. Capture the Paseo client as early as possible via lifecycle hooks
-  // (the renamed replacements for the deprecated server.on aliases), and clean
-  // up timers plus persisted data when an agent is archived.
+  // 2. Capture the Paseo client as early as possible via lifecycle hooks;
+  // clean up timers plus persisted data when an agent is archived.
   const unsubArchived = server.addHook("agent.archive.after", async ({ agent }, { paseo }) => {
     scheduler.setPaseoClient(paseo);
     await scheduler.archiveAgent(agent.id);
@@ -28,7 +27,7 @@ export default function contribute(server: PluginServerContext) {
 
   // 3. Push the task list to clients instead of letting them poll every few
   // seconds: emit the current list on subscribe, then on every change.
-  server.handle(tasksSubscription, async ({ agentId }, { push, signal }) => {
+  server.handle(tasksSubscription, async ({ agentId }, { push }) => {
     const emit = async () => {
       try {
         await push(scheduler.list(agentId));
@@ -39,11 +38,10 @@ export default function contribute(server: PluginServerContext) {
     await ready; // Recover persisted tasks before the first emit, if init is still in flight.
     await emit();
     const unsubscribe = scheduler.subscribeTasksChange((changedAgentId) => {
-      if (!agentId || changedAgentId === undefined || changedAgentId === agentId) {
+      if (!agentId || changedAgentId === agentId) {
         void emit();
       }
     });
-    signal.addEventListener("abort", unsubscribe, { once: true });
     return unsubscribe;
   });
 

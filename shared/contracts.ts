@@ -45,8 +45,7 @@ export const cancelTaskRpc = defineRpc({
   }),
 });
 
-// Push the scheduled-task list to clients so they never poll. Emits the current
-// list once on subscribe, then again on every create, cancel, trigger, or archive.
+// Push the scheduled-task list to clients so they never poll.
 export const tasksSubscription = defineSubscription({
   name: "schedule.tasks.subscribe",
   input: z.object({
