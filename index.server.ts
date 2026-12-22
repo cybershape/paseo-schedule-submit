@@ -6,7 +6,7 @@ export default function contribute(server: PluginServerContext) {
   const scheduler = new TaskScheduler();
 
   // 1. Initialize and auto-recover unfinished scheduled tasks.
-  scheduler.init().catch((err) => {
+  const ready = scheduler.init().catch((err) => {
     console.error("[paseo-schedule-submit] Error during scheduler initialization:", err);
   });
 
@@ -36,6 +36,7 @@ export default function contribute(server: PluginServerContext) {
         // Events pushed after the subscriber released are dropped by Paseo.
       }
     };
+    await ready; // Recover persisted tasks before the first emit, if init is still in flight.
     await emit();
     const unsubscribe = scheduler.subscribeTasksChange((changedAgentId) => {
       if (!agentId || changedAgentId === undefined || changedAgentId === agentId) {

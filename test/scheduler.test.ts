@@ -196,6 +196,40 @@ async function runTests() {
 
     schedulerLabel.dispose();
 
+    console.log("--- Test 8: Tasks-Change Subscription Fires on Every Mutation ---");
+    const schedulerNotify = new TaskScheduler({ baseDir: testBaseDir });
+    schedulerNotify.setPaseoClient(mockPaseo);
+
+    const changeEvents: Array<string | undefined> = [];
+    const unsubscribe = schedulerNotify.subscribeTasksChange((agentId) => changeEvents.push(agentId));
+
+    // Create -> notified with the creating agentId.
+    const notifyTask1 = await schedulerNotify.create("agent_notify_1", "1h", "Notify 1", "ws_300");
+    assert(changeEvents.length === 1 && changeEvents[0] === "agent_notify_1", "create should notify with agentId");
+
+    // Cancel -> notified with the affected agentId.
+    await schedulerNotify.cancel(notifyTask1.id);
+    assert(changeEvents.length === 2 && changeEvents[1] === "agent_notify_1", "cancel should notify with agentId");
+
+    // Trigger -> notified when a task fires.
+    const notifyTask2 = await schedulerNotify.create("agent_notify_2", "0.1s", "Notify 2", "ws_300");
+    await delay(180);
+    assert(changeEvents.some((id) => id === "agent_notify_2"), "trigger should notify with agentId");
+    assert(sentMessages.some((m) => m.content === "Notify 2"), "triggered task should be dispatched");
+
+    // Archive -> notified with the archived agentId.
+    const notifyTask3 = await schedulerNotify.create("agent_notify_3", "1h", "Notify 3", "ws_300");
+    await schedulerNotify.archiveAgent("agent_notify_3");
+    assert(changeEvents.some((id) => id === "agent_notify_3"), "archive should notify with agentId");
+
+    // Unsubscribe -> no further events.
+    const eventsBeforeUnsub = changeEvents.length;
+    unsubscribe();
+    await schedulerNotify.create("agent_notify_1", "1h", "Notify 4", "ws_300");
+    assert(changeEvents.length === eventsBeforeUnsub, "unsubscribed listener should stop receiving events");
+
+    schedulerNotify.dispose();
+
     console.log("All scheduler persistence and recovery tests passed successfully!");
   } finally {
     await fs.rm(testBaseDir, { recursive: true, force: true }).catch(() => {});

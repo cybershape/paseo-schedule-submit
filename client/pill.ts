@@ -35,6 +35,7 @@ export function contributeComposerPills(client: PluginClientContext) {
     });
 
     pills.set(agent.id, { registration: pill, label: dict.pillLabel });
+    applyCounts(lastTasks);
   };
 
   const remove = (agentId: string) => {
@@ -50,7 +51,9 @@ export function contributeComposerPills(client: PluginClientContext) {
   };
 
   // One shared update drives every pill label: "Schedule" -> "Schedule(n)" when n > 0.
+  let lastTasks: ScheduledTask[] = [];
   const applyCounts = (tasks: ScheduledTask[]) => {
+    lastTasks = tasks;
     if (lifetime.signal.aborted || pills.size === 0) return;
     const dict = getI18n();
     const counts = new Map<string, number>();
