@@ -36,12 +36,14 @@ export default function contribute(server: PluginServerContext) {
       }
     };
     await ready; // Recover persisted tasks before the first emit, if init is still in flight.
-    await emit();
+    // Register before the first emit: a mutation landing during the emit would
+    // otherwise notify an empty listener set and be missed until the next change.
     const unsubscribe = scheduler.subscribeTasksChange((changedAgentId) => {
       if (!agentId || changedAgentId === agentId) {
         void emit();
       }
     });
+    await emit();
     return unsubscribe;
   });
 
