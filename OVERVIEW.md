@@ -4,7 +4,9 @@ Schedule user messages to agents in Paseo with a composer pill button, an intuit
 
 ## How it works
 
-When you schedule a message, the timer runs in the background inside the Paseo daemon process. Closing the popover, switching workspaces, or navigating away will not interrupt scheduled jobs. When the scheduled time arrives, the message is dispatched to the target agent as a user prompt and automatically triggers agent execution.
+The plugin runs timers on the daemon host. You can close the app or switch workspaces after scheduling. The host measures relative delays. Clock times use the time zone of the device where you scheduled the message.
+
+When a message is due, the plugin submits it to the daemon queue. A busy agent can receive it after the current turn. Acknowledgement means the daemon accepted the message. The provider may still fail to run it.
 
 ## Features
 
@@ -18,8 +20,9 @@ When you schedule a message, the timer runs in the background inside the Paseo d
 
 ## Requirements and privacy
 
-- Requires Paseo 0.11.0 or later.
+- Requires Paseo 0.23.0 or later and the Owner permission `daemon.manage`.
 - Pending schedules are persisted per-agent to local storage (`~/.paseo/plugins-data/paseo-schedule-submit/agents/<agentId>.json`).
-- Daemon restarts automatically restore pending timers and resume scheduled dispatching.
+- After sleep or restart, messages up to five minutes late are submitted. Older unsent messages expire.
+- Failed submissions are retried after 5 seconds and then 30 seconds using the same message ID. If retries fail or a retry expires, the failed record remains visible until you remove it or archive the agent.
 - Archiving an agent automatically cleans up its pending timers and deletes its persisted task file.
 - When a schedule fires, its message is sent to the target agent provider.

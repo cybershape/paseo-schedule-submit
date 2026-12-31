@@ -1,12 +1,18 @@
-import { getI18n, type I18nDictionary } from "./i18n";
+import { getI18n } from "./i18n";
 
 export const MAX_TIMEOUT_MS = 2147483647; // Node.js 32-bit signed integer max limit (~24.8 days)
 
+const duration = /^\+?(\d+(?:\.\d+)?)\s*(s|sec|seconds?|m|min|minutes?|h|hours?|d|days?)$/i;
+
+export function isDuration(input: string): boolean {
+  return duration.test(input.trim());
+}
+
 export interface ParsedTimeResult {
+  relative: boolean;
   valid: true;
   targetDate: Date;
   delayMs: number;
-  displayText: string;
 }
 
 export interface ParsedTimeError {
@@ -23,7 +29,7 @@ export function parseTargetTime(input: string, now = new Date(), dict = getI18n(
   }
 
   // 1. Relative duration: e.g. 10s, 5m, 1h, 2.5h, +5m, +30s
-  const relativeMatch = trimmed.match(/^\+?(\d+(?:\.\d+)?)\s*(s|sec|seconds?|m|min|minutes?|h|hours?|d|days?)$/i);
+  const relativeMatch = duration.exec(trimmed);
   if (relativeMatch) {
     const value = parseFloat(relativeMatch[1]);
     const unit = relativeMatch[2].toLowerCase();
@@ -33,61 +39,55 @@ export function parseTargetTime(input: string, now = new Date(), dict = getI18n(
     else if (unit.startsWith("h")) ms = value * 3600 * 1000;
     else if (unit.startsWith("d")) ms = value * 86400 * 1000;
 
-    if (ms <= 0) return { valid: false, error: dict.invalidTimePrefix };
+    if (ms < 1) return { valid: false, error: dict.invalidTimePrefix };
     if (ms > MAX_TIMEOUT_MS) return { valid: false, error: dict.timeoutOverflowError };
     const targetDate = new Date(now.getTime() + ms);
     return {
       valid: true,
+      relative: true,
       targetDate,
       delayMs: ms,
-      displayText: formatDisplayCountdown(targetDate, ms, dict),
     };
   }
 
-  // 2. Clock time today: e.g. 14:30 or 14:30:00
-  const timeMatch = trimmed.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
-  if (timeMatch) {
-    const hour = parseInt(timeMatch[1], 10);
-    const minute = parseInt(timeMatch[2], 10);
-    const second = timeMatch[3] ? parseInt(timeMatch[3], 10) : 0;
-    if (hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59) {
-      return { valid: false, error: dict.invalidTimePrefix };
-    }
-    const targetDate = new Date(now);
-    targetDate.setHours(hour, minute, second, 0);
-    // If this time today has already passed, roll over to tomorrow
-    if (targetDate.getTime() <= now.getTime()) {
-      targetDate.setDate(targetDate.getDate() + 1);
-    }
-    const delayMs = targetDate.getTime() - now.getTime();
-    return {
-      valid: true,
-      targetDate,
-      delayMs,
-      displayText: formatDisplayCountdown(targetDate, delayMs, dict),
-    };
+  // Parse wall time on the client. Reject normalized dates and gaps at the DST transition.
+  const match = trimmed.match(/^(?:(\d{4})[-/](\d{2})[-/](\d{2})[ T])?(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+  const invalid = { valid: false, error: dict.invalidTimePrefix } as const;
+  if (!match) return invalid;
+  const [, year, month, day, h, m, s = "0"] = match;
+  const date = new Date(now);
+  date.setHours(12, 0, 0, 0);
+  if (year) {
+    date.setFullYear(+year, +month - 1, +day);
+    if (date.getMonth() !== +month - 1 || date.getDate() !== +day) return invalid;
   }
 
-  // 3. Absolute date-time: e.g. 2025-05-01 14:30 or 2025/05/01 14:30:00
-  const parsed = Date.parse(trimmed.replace(/-/g, "/"));
-  if (!Number.isNaN(parsed)) {
-    const targetDate = new Date(parsed);
-    const delayMs = targetDate.getTime() - now.getTime();
-    if (delayMs <= 0) {
-      return { valid: false, error: dict.invalidTimePrefix };
+  const atTime = () => {
+    const target = new Date(date);
+    target.setHours(+h, +m, +s, 0);
+    return target;
+  };
+  const matches = (d: Date) => d.getHours() === +h && d.getMinutes() === +m && d.getSeconds() === +s;
+  let targetDate = atTime();
+  if (targetDate <= now) {
+    // During a fall-back hour the second occurrence can still be in the future.
+    const delta = now.getTimezoneOffset() - targetDate.getTimezoneOffset();
+    const later = new Date(targetDate.getTime() + delta * 60000);
+    if (later > now && matches(later)) targetDate = later;
+    else if (!year) {
+      date.setDate(date.getDate() + 1);
+      targetDate = atTime();
     }
-    if (delayMs > MAX_TIMEOUT_MS) {
-      return { valid: false, error: dict.timeoutOverflowError };
-    }
-    return {
-      valid: true,
-      targetDate,
-      delayMs,
-      displayText: formatDisplayCountdown(targetDate, delayMs, dict),
-    };
   }
-
-  return { valid: false, error: dict.invalidTimePrefix };
+  const delayMs = targetDate.getTime() - now.getTime();
+  if (!matches(targetDate) || delayMs <= 0) return invalid;
+  if (delayMs > MAX_TIMEOUT_MS) return { valid: false, error: dict.timeoutOverflowError };
+  return {
+    valid: true,
+    relative: false,
+    targetDate,
+    delayMs,
+  };
 }
 
 export function formatDisplayCountdown(targetDate: Date, delayMs: number, dict = getI18n()): string {

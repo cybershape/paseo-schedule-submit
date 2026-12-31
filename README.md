@@ -4,6 +4,8 @@
 
 A Paseo plugin that adds a scheduled submission button (Composer Pill) above the agent conversation input box, supports an intuitive popover UI for scheduling time and content, and provides a `/schedule` slash command.
 
+Requires Paseo 0.23.0 or later and the Owner permission `daemon.manage`.
+
 ---
 
 ## Features
@@ -15,8 +17,8 @@ A Paseo plugin that adds a scheduled submission button (Composer Pill) above the
 2. **Intuitive Popover UI**:
    - **Quick Presets**: One-click delay options like `+1m`, `+5m`, `+15m`, `+30m`, `+1h`, `+2h`.
    - **Smart Time Parsing**:
-     - Relative duration: e.g. `10s`, `5m`, `2h`.
-     - Clock time: e.g. `14:30` or `18:00:00` (automatically rolls over to tomorrow if today's time has already passed).
+     - The daemon measures relative delays such as `10s`, `5m` and `2h`.
+     - Clock times such as `14:30` and `18:00:00` use the client time zone. If the time has already passed when entered, the preview shows tomorrow.
      - Full date-time: e.g. `2025-05-01 10:00`.
    - **Real-Time Preview**: Shows computed execution time dynamically while typing (e.g. `✓ Expected: Today 16:35:00 (5m later)`).
    - **Clean Form Layout**: Aligned Time and Message inputs with format hints strictly confined to the input area.
@@ -27,11 +29,13 @@ A Paseo plugin that adds a scheduled submission button (Composer Pill) above the
    - Daemon restarts automatically restore pending timers and resume scheduled dispatching.
    - Archiving an agent automatically cleans up its pending timers and removes its persisted task file.
    - Closing the popover, switching agents, or navigating away will not interrupt the timers.
-   - When the scheduled time arrives, the content is submitted as a real user message to the target agent and execution triggers automatically.
+   - After sleep or restart, a message that is at most five minutes late is submitted. Older unsent messages expire.
+   - The daemon queues the message behind a running turn. Queue acceptance does not guarantee provider execution.
+   - Failed submissions retry after 5 seconds and then 30 seconds with the original message ID. Failed records remain visible after the final attempt or an expired retry. Remove them with the trash button or the cancel command.
 
 4. **Dynamic Workspace Labeling**:
    - Workspaces with pending scheduled tasks are automatically labeled with a blue `schedule` badge.
-   - When all scheduled tasks within a workspace are executed or cancelled (active count reaches 0), the `schedule` label is automatically cleared.
+   - When the workspace has no active tasks, the `schedule` label is automatically cleared.
 
 5. **Slash Command**:
    - Keyboard-friendly users can type commands directly in the composer box:

@@ -1,43 +1,39 @@
-import type { PluginButtonContentProps } from "@getpaseo/plugin/client";
+import type { PluginComposerPillPopoverProps } from "@getpaseo/plugin/client";
 import { useRpc } from "@getpaseo/plugin/client";
-import { Icon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/react-native";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Icon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
+import { useMutation } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { cancelTaskRpc, createTaskRpc, listTasksRpc } from "../shared/contracts";
-import { getI18n } from "../shared/i18n";
+import {
+  cancelTaskRpc,
+  createTaskRpc,
+  isFailed,
+} from "../shared/contracts";
+import type { I18nDictionary } from "../shared/i18n";
 import { formatDisplayCountdown, parseTargetTime } from "../shared/time";
-import { inputStyle, radius } from "./ui";
+import { inputStyle, radius, useScheduledTasks } from "./ui";
 
 const PRESETS = ["1m", "5m", "15m", "30m", "1h", "2h"];
 
-export function SchedulePopover({ theme, layout, close, ...target }: PluginButtonContentProps) {
+type Props = PluginComposerPillPopoverProps & { dict: I18nDictionary };
+
+export function SchedulePopover(props: Props) {
+  if (!props.agentId) {
+    return <Text style={{ color: props.theme.colors.statusDanger }}>{props.dict.agentContextError}</Text>;
+  }
+  return <AgentSchedulePopover key={props.agentId} {...props} />;
+}
+
+function AgentSchedulePopover({ theme, layout, close, agentId, workspaceId, dict }: Props) {
   const colors = theme.colors;
   const toast = useToast();
-  const queryClient = useQueryClient();
-  const dict = useMemo(() => getI18n(), []);
-
-  if (target.context !== "agent") {
-    return (
-      <View style={{ padding: 12 }}>
-        <Text style={{ color: colors.statusDanger, fontSize: 13 }}>
-          {dict.agentContextError}
-        </Text>
-      </View>
-    );
-  }
-
-  const agentId = target.agentId;
-
-  const listTasks = useRpc(listTasksRpc);
+  const { tasks, failed } = useScheduledTasks(agentId);
   const createTask = useRpc(createTaskRpc);
   const cancelTask = useRpc(cancelTaskRpc);
 
-  // 1. Initially no preset selected, input empty
   const [delayInput, setDelayInput] = useState("");
   const [content, setContent] = useState("");
 
-  // 2. Refresh current timestamp every second to drive countdown updates
   const [now, setNow] = useState(Date.now());
   useEffect(() => {
     const timer = setInterval(() => {
@@ -46,64 +42,48 @@ export function SchedulePopover({ theme, layout, close, ...target }: PluginButto
     return () => clearInterval(timer);
   }, []);
 
-  // Query scheduled tasks for the current agent
-  const tasksQuery = useQuery({
-    queryKey: ["scheduled-tasks", agentId],
-    queryFn: () => listTasks({ agentId }),
-    refetchInterval: 3000,
-  });
+  // Keep the chosen clock occurrence fixed. Crossing it must never silently add a day.
+  const timePreview = useMemo(() => delayInput.trim()
+    ? parseTargetTime(delayInput, new Date(), dict) : null, [delayInput, dict]);
+  const expired = timePreview?.valid && !timePreview.relative && timePreview.targetDate.getTime() <= now;
 
-  // Parse time input in real-time and provide preview
-  const timePreview = useMemo(() => {
-    if (!delayInput.trim()) return null;
-    return parseTargetTime(delayInput, new Date(now), dict);
-  }, [delayInput, now, dict]);
-
-  // Create scheduled task
   const createMutation = useMutation({
     mutationFn: async () => {
       if (!content.trim()) throw new Error(dict.emptyContentError);
-      if (!timePreview || !timePreview.valid) {
-        throw new Error(timePreview ? timePreview.error : dict.timeRequiredError);
+      if (!timePreview?.valid) throw new Error(dict.timeRequiredError);
+      if (!timePreview.relative && timePreview.targetDate.getTime() <= Date.now()) {
+        throw new Error(dict.expired);
       }
-      return await createTask({
+      return createTask({
         agentId,
-        workspaceId: target.workspaceId,
+        workspaceId,
         delayOrTime: delayInput.trim(),
+        ...(!timePreview.relative && { triggerAt: timePreview.targetDate.toISOString() }),
         content: content.trim(),
       });
     },
     onSuccess: () => {
       toast.show(dict.createdSuccess, { variant: "success" });
       setContent("");
-      queryClient.invalidateQueries({ queryKey: ["scheduled-tasks", agentId] });
     },
-    onError: (err: any) => {
-      toast.show(err.message || dict.cancelFail, { variant: "error" });
-    },
+    onError: err => toast.error(err.message || dict.createFail),
   });
 
-  // Cancel task
   const cancelMutation = useMutation({
     mutationFn: async (taskId: string) => {
-      return await cancelTask({ taskId });
+      const result = await cancelTask({ taskId });
+      if (!result.success) throw new Error(dict.cancelFail);
     },
-    onSuccess: () => {
-      toast.show(dict.cancelledSuccess, { variant: "info" });
-      queryClient.invalidateQueries({ queryKey: ["scheduled-tasks", agentId] });
-    },
+    onSuccess: () => toast.show(dict.cancelledSuccess, { variant: "info" }),
+    onError: err => toast.error(err.message || dict.cancelFail),
   });
-
-  const tasks = tasksQuery.data ?? [];
+  const disabled = createMutation.isPending || !timePreview?.valid || expired || !content.trim();
 
   return (
-    <View
-      style={{
-        width: layout.compact ? "100%" : 320,
-        maxHeight: layout.compact ? undefined : 480,
-        gap: 10,
-        padding: 4,
-      }}
+    <ScrollView
+      keyboardShouldPersistTaps="handled"
+      style={{ width: layout.compact ? "100%" : 320, maxHeight: 440, flexShrink: 1 }}
+      contentContainerStyle={{ gap: 10, padding: 4 }}
     >
       {/* Header title and close button */}
       <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
@@ -190,13 +170,15 @@ export function SchedulePopover({ theme, layout, close, ...target }: PluginButto
 
             {/* Expected trigger time or error preview */}
             {timePreview && (
-              timePreview.valid ? (
+              timePreview.valid && !expired ? (
                 <Text style={{ color: colors.statusSuccess, fontSize: 11, paddingHorizontal: 2 }}>
-                  ✓ {dict.expectedPrefix}{timePreview.displayText}
+                  ✓ {dict.expectedPrefix}{timePreview.relative
+                    ? formatDisplayCountdown(new Date(now + timePreview.delayMs), timePreview.delayMs, dict)
+                    : formatDisplayCountdown(timePreview.targetDate, timePreview.targetDate.getTime() - now, dict)}
                 </Text>
               ) : (
                 <Text style={{ color: colors.statusDanger, fontSize: 11, paddingHorizontal: 2 }}>
-                  ⚠ {timePreview.error}
+                  ⚠ {timePreview.valid ? dict.expired : timePreview.error}
                 </Text>
               )
             )}
@@ -235,7 +217,7 @@ export function SchedulePopover({ theme, layout, close, ...target }: PluginButto
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={dict.submitBtn}
-        disabled={createMutation.isPending || !timePreview?.valid || !content.trim()}
+        disabled={disabled}
         onPress={() => createMutation.mutate()}
         style={({ pressed }) => ({
           backgroundColor: colors.accent,
@@ -245,7 +227,7 @@ export function SchedulePopover({ theme, layout, close, ...target }: PluginButto
           justifyContent: "center",
           flexDirection: "row",
           gap: 6,
-          opacity: createMutation.isPending || !timePreview?.valid || !content.trim() ? 0.45 : pressed ? 0.8 : 1,
+          opacity: disabled ? 0.45 : pressed ? 0.8 : 1,
         })}
       >
         <Icon name="Send" size={13} color={colors.accentForeground} />
@@ -255,63 +237,62 @@ export function SchedulePopover({ theme, layout, close, ...target }: PluginButto
       </Pressable>
 
       {/* Scheduled tasks list for current agent */}
-      {tasks.length > 0 && (
+      {!tasks && (
+        <Text style={{ color: failed ? colors.statusDanger : colors.foregroundMuted }}>
+          {failed ? dict.loadFail : dict.loading}
+        </Text>
+      )}
+      {tasks && tasks.length > 0 && (
         <View style={{ marginTop: 4, gap: 6, borderTopWidth: 1, borderTopColor: colors.border, paddingTop: 8 }}>
           <Text style={{ color: colors.foregroundMuted, fontSize: 11, fontWeight: "600" }}>
             {dict.scheduledTasksHeader(tasks.length)}
           </Text>
-          <ScrollView
-            keyboardShouldPersistTaps="handled"
-            style={{ maxHeight: 150, minHeight: 0 }}
-            contentContainerStyle={{ gap: 6 }}
-          >
-            {tasks.map((task) => {
-              const targetDate = new Date(task.triggerAt);
-              const remainingMs = targetDate.getTime() - now;
-              const timeDisplay = formatDisplayCountdown(targetDate, remainingMs, dict);
+          {tasks.map((task) => {
+            const targetDate = new Date(task.retryAt ?? task.triggerAt);
+            const remainingMs = targetDate.getTime() - now;
+            const timeDisplay = formatDisplayCountdown(targetDate, remainingMs, dict);
 
-              return (
-                <View
-                  key={task.id}
-                  style={{
-                    backgroundColor: colors.surface1,
-                    borderWidth: 1,
-                    borderColor: colors.border,
-                    borderRadius: radius - 2,
-                    padding: 8,
-                    flexDirection: "row",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 8,
-                  }}
-                >
-                  <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                    <Text numberOfLines={1} style={{ color: colors.accent, fontSize: 11, fontWeight: "600" }}>
-                      ⏰ {timeDisplay}
-                    </Text>
-                    <Text numberOfLines={2} style={{ color: colors.foreground, fontSize: 12 }}>
-                      {task.content}
-                    </Text>
-                  </View>
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel="Cancel task"
-                    onPress={() => cancelMutation.mutate(task.id)}
-                    disabled={cancelMutation.isPending}
-                    style={({ pressed }) => ({
-                      padding: 4,
-                      borderRadius: 4,
-                      backgroundColor: pressed ? colors.surface2 : "transparent",
-                    })}
-                  >
-                    <Icon name="Trash2" size={13} color={colors.statusDanger} />
-                  </Pressable>
+            return (
+              <View
+                key={task.id}
+                style={{
+                  backgroundColor: colors.surface1,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  borderRadius: radius - 2,
+                  padding: 8,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                }}
+              >
+                <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                  <Text numberOfLines={1} style={{ color: isFailed(task) ? colors.statusDanger : colors.accent, fontSize: 11, fontWeight: "600" }}>
+                    {isFailed(task) ? dict.failed : (task.retryAt ? dict.retry : "⏰ ") + timeDisplay}
+                  </Text>
+                  <Text numberOfLines={2} style={{ color: colors.foreground, fontSize: 12 }}>
+                    {task.content}
+                  </Text>
                 </View>
-              );
-            })}
-          </ScrollView>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Cancel task"
+                  onPress={() => cancelMutation.mutate(task.id)}
+                  disabled={cancelMutation.isPending}
+                  style={({ pressed }) => ({
+                    padding: 4,
+                    borderRadius: 4,
+                    backgroundColor: pressed ? colors.surface2 : "transparent",
+                  })}
+                >
+                  <Icon name="Trash2" size={13} color={colors.statusDanger} />
+                </Pressable>
+              </View>
+            );
+          })}
         </View>
       )}
-    </View>
+    </ScrollView>
   );
 }

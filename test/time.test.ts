@@ -1,66 +1,46 @@
-import { parseTargetTime, formatDisplayCountdown } from "../shared/time";
+import assert from "node:assert/strict";
+import { MAX_TIMEOUT_MS, parseTargetTime } from "../shared/time";
+import { timestamp } from "../shared/contracts";
 
-function assert(condition: boolean, msg: string) {
-  if (!condition) throw new Error("Assertion failed: " + msg);
+function parse(input: string, now: Date) {
+  const result = parseTargetTime(input, now);
+  assert(result.valid, input);
+  return result;
 }
 
-// 1. Relative duration tests
-{
-  const now = new Date("2025-01-01T12:00:00Z");
-  const res1 = parseTargetTime("10s", now);
-  assert(res1.valid === true, "10s should be valid");
-  if (res1.valid) {
-    assert(res1.delayMs === 10000, "10s should be 10000ms");
-    assert(res1.targetDate.getTime() === now.getTime() + 10000, "target date should match");
-  }
-
-  const res2 = parseTargetTime("+5m", now);
-  assert(res2.valid === true, "+5m should be valid");
-  if (res2.valid) {
-    assert(res2.delayMs === 300000, "5m should be 300000ms");
-  }
-
-  const res3 = parseTargetTime("1h", now);
-  assert(res3.valid === true, "1h should be valid");
-  if (res3.valid) {
-    assert(res3.delayMs === 3600000, "1h should be 3600000ms");
-  }
+const now = new Date(2026, 11, 31, 10);
+for (const [input, ms] of [["10s", 10000], ["+5m", 300000], ["1h", 3600000], ["2.5h", 9000000]] as const) {
+  const result = parse(input, now);
+  assert.equal(result.relative, true);
+  assert.equal(result.delayMs, ms);
+  assert.equal(result.targetDate.getTime(), now.getTime() + ms);
+}
+assert.equal(parse("2147483.647s", now).delayMs, MAX_TIMEOUT_MS);
+for (const bad of ["", "abc", "30d", "0s", "0.0001s", "24:00", "12:99", "2027-01-00 10:00"]) {
+  assert.equal(parseTargetTime(bad, now).valid, false, bad);
 }
 
-// 2. Same-day clock time tests
-{
-  const now = new Date();
-  now.setHours(10, 0, 0, 0);
+const tomorrow = new Date(now);
+tomorrow.setDate(tomorrow.getDate() + 1);
+tomorrow.setHours(9);
+assert.deepEqual(parse("09:00", now).targetDate, tomorrow);
+assert.deepEqual(parse("2027-01-01 09:00", now).targetDate, tomorrow);
+assert.deepEqual(parse("11:30", now).targetDate, new Date(2026, 11, 31, 11, 30));
+assert.deepEqual(parse("10:00", now).targetDate, new Date(2027, 0, 1, 10));
+assert.equal(parse("19:30", now).relative, false);
+assert.equal(parseTargetTime("2026-12-31 10:00", now).valid, false);
+assert.equal(timestamp.safeParse("2027-01-01T09:00:00").success, false);
+assert.equal(timestamp.safeParse("2027-01-01T09:00:00-05:00").success, true);
+assert.equal(timestamp.safeParse("2027-01-01T14:00:00.000Z").success, true);
 
-  // Set 11:30 (future time today)
-  const resFuture = parseTargetTime("11:30", now);
-  assert(resFuture.valid === true, "11:30 should be valid");
-  if (resFuture.valid) {
-    assert(resFuture.targetDate.getHours() === 11, "should be 11 hours");
-    assert(resFuture.targetDate.getMinutes() === 30, "should be 30 minutes");
-    assert(resFuture.targetDate.getDate() === now.getDate(), "should be today");
-  }
-
-  // Set 09:00 (past time today, automatically roll over to tomorrow)
-  const resPast = parseTargetTime("09:00", now);
-  assert(resPast.valid === true, "09:00 should roll over to tomorrow");
-  if (resPast.valid) {
-    assert(resPast.targetDate.getHours() === 9, "should be 9 hours");
-    assert(resPast.targetDate.getDate() === now.getDate() + 1, "should be tomorrow");
-  }
+const zone = process.env.TZ;
+try {
+  process.env.TZ = "America/New_York";
+  assert.equal(parse("19:30", new Date("2026-12-30T23:00:00Z")).targetDate.toISOString(), "2026-12-31T00:30:00.000Z");
+  assert.equal(parseTargetTime("02:30", new Date(2026, 2, 8, 0)).valid, false);
+  assert.equal(parse("01:30", new Date("2026-11-01T06:10:00Z")).targetDate.toISOString(), "2026-11-01T06:30:00.000Z");
+} finally {
+  if (zone === undefined) delete process.env.TZ;
+  else process.env.TZ = zone;
 }
-
-// 3. Invalid format and overflow tests
-{
-  const resEmpty = parseTargetTime("");
-  assert(resEmpty.valid === false, "empty string should fail");
-
-  const resInvalid = parseTargetTime("abc");
-  assert(resInvalid.valid === false, "invalid string should fail");
-
-  // 30d exceeds Node's 24.8-day timer limit
-  const resOverflow = parseTargetTime("30d");
-  assert(resOverflow.valid === false, "30d should fail due to timer limit");
-}
-
-console.log("All time tests passed successfully!");
+console.log("Time tests passed");

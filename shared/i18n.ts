@@ -20,6 +20,12 @@ export interface I18nDictionary {
   createdSuccess: string;
   cancelledSuccess: string;
   cancelFail: string;
+  createFail: string;
+  loadFail: string;
+  loading: string;
+  failed: string;
+  retry: string;
+  expired: string;
   triggering: string;
   slashHelp: string;
   noTasks: string;
@@ -54,7 +60,13 @@ export const zhDict: I18nDictionary = {
   invalidTimePrefix: '格式不符 (支持 "5m", "30s", "14:30" 等)',
   createdSuccess: "已成功设置定时任务",
   cancelledSuccess: "已取消该定时任务",
-  cancelFail: "取消失败",
+  cancelFail: "取消失败，任务可能已开始投递或已移除",
+  createFail: "创建定时任务失败",
+  loadFail: "无法同步定时任务，请重新打开面板",
+  loading: "正在加载定时任务…",
+  failed: "投递失败，已停止重试",
+  retry: "下次重试 ",
+  expired: "预览时间已过，请重新选择时间",
   triggering: "触发中…",
   slashHelp: "用法: /schedule in 5m <内容> 或 /schedule at 18:00 <内容> 或 /schedule list",
   noTasks: "当前 Agent 无待执行的定时任务。",
@@ -89,7 +101,13 @@ export const enDict: I18nDictionary = {
   invalidTimePrefix: 'Invalid format (use e.g. "5m", "30s", "14:30")',
   createdSuccess: "Scheduled task created successfully",
   cancelledSuccess: "Scheduled task cancelled",
-  cancelFail: "Failed to cancel task",
+  cancelFail: "Could not cancel. The task may be sending or already removed.",
+  createFail: "Failed to schedule message",
+  loadFail: "Cannot sync tasks. Reopen this panel to try again.",
+  loading: "Loading scheduled tasks…",
+  failed: "Delivery failed. No more retries.",
+  retry: "Retry ",
+  expired: "The preview time has passed. Choose another time.",
   triggering: "Triggering…",
   slashHelp: "Usage: /schedule in 5m <message> or /schedule at 18:00 <message> or /schedule list",
   noTasks: "No active scheduled tasks for this agent.",
@@ -106,55 +124,6 @@ export const enDict: I18nDictionary = {
   },
 };
 
-/**
- * Determine whether the current runtime environment uses a Chinese locale
- * (safe across Browser, React Native, and Node environments).
- */
-export function isChineseLocale(): boolean {
-  const g = globalThis as Record<string, any>;
-
-  try {
-    // 1. Try reading Paseo's language preference from localStorage
-    if (g.window?.localStorage) {
-      const raw = g.window.localStorage.getItem("@paseo:app-settings");
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (parsed?.language) {
-          const lang = String(parsed.language).toLowerCase();
-          if (lang.startsWith("zh")) {
-            return true;
-          }
-          if (lang !== "system") {
-            return false;
-          }
-        }
-      }
-    }
-  } catch {
-    // Ignore error
-  }
-
-  // 2. Check DOM document element lang attribute
-  if (g.document?.documentElement?.lang) {
-    if (String(g.document.documentElement.lang).toLowerCase().startsWith("zh")) {
-      return true;
-    }
-  }
-
-  // 3. Check navigator language settings
-  if (g.navigator) {
-    if (Array.isArray(g.navigator.languages) && g.navigator.languages.length > 0) {
-      const first = String(g.navigator.languages[0]).toLowerCase();
-      if (first.startsWith("zh")) return true;
-    }
-    if (g.navigator.language && String(g.navigator.language).toLowerCase().startsWith("zh")) {
-      return true;
-    }
-  }
-
-  return false;
-}
-
-export function getI18n(): I18nDictionary {
-  return isChineseLocale() ? zhDict : enDict;
+export function getI18n(locale = "en"): I18nDictionary {
+  return locale.toLowerCase().startsWith("zh") ? zhDict : enDict;
 }

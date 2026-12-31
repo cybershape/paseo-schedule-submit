@@ -1,11 +1,11 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { contributeComposerPills } from "./client/pill";
-import { cancelTaskRpc, createTaskRpc, listTasksRpc } from "./shared/contracts";
+import { isFailed, cancelTaskRpc, createTaskRpc, listTasksRpc } from "./shared/contracts";
 import { getI18n } from "./shared/i18n";
 import { formatDisplayCountdown, parseTargetTime } from "./shared/time";
 
 export default function contribute(client: PluginClientContext) {
-  const dict = getI18n();
+  const dict = getI18n(client.i18n.locale);
 
   // 1. Register Composer Pill button and popover panel
   const cleanupPills = contributeComposerPills(client);
@@ -17,7 +17,7 @@ export default function contribute(client: PluginClientContext) {
     argumentHint: dict.slashHelp,
     context: "agent",
     async onSubmit({ args, agent, workspace, rpc }) {
-      const currentDict = getI18n();
+      const currentDict = getI18n(client.i18n.locale);
       const trimmed = args.trim();
       if (!trimmed) {
         throw new Error(currentDict.slashHelp);
@@ -30,11 +30,11 @@ export default function contribute(client: PluginClientContext) {
           throw new Error(currentDict.noTasks);
         }
         const lines = tasks.map((t) => {
-          const targetDate = new Date(t.triggerAt);
+          const targetDate = new Date(t.retryAt ?? t.triggerAt);
           const remainingMs = targetDate.getTime() - Date.now();
           return currentDict.taskFormat(
             t.id,
-            formatDisplayCountdown(targetDate, remainingMs, currentDict),
+            isFailed(t) ? currentDict.failed : formatDisplayCountdown(targetDate, remainingMs, currentDict),
             t.content,
           );
         });
@@ -75,6 +75,7 @@ export default function contribute(client: PluginClientContext) {
         agentId: agent.id,
         workspaceId: workspace.id,
         delayOrTime: timeInput,
+        ...(!parsed.relative && { triggerAt: parsed.targetDate.toISOString() }),
         content: contentInput,
       });
     },

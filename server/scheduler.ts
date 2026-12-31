@@ -1,361 +1,301 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import type { PluginHandlerContext } from "@getpaseo/plugin/server";
-import type { ScheduledTask } from "../shared/contracts";
-import { parseTargetTime } from "../shared/time";
+import type { PluginServerContext } from "@getpaseo/plugin/server";
+import { isFailed, scheduledTaskSchema, timestamp, type ScheduledTask } from "../shared/contracts";
+import { isDuration, MAX_TIMEOUT_MS, parseTargetTime } from "../shared/time";
 
-type PaseoApi = PluginHandlerContext["paseo"];
+type PaseoApi = PluginServerContext["paseo"];
+type Job = { task: ScheduledTask; due: number; timer?: NodeJS.Timeout };
+type Listener = (agentId: string) => void;
+type Queue = Map<string, Promise<void>>;
+const log = "[paseo-schedule-submit]";
+const retryDelays = [5_000, 30_000];
 
-interface ActiveJob {
-  task: ScheduledTask;
-  timer: NodeJS.Timeout;
-}
-
-export interface TaskSchedulerOptions {
+interface Options {
   baseDir?: string;
   gracePeriodMs?: number;
-  workspaceLabelSetter?: (workspaceId: string, assigned: boolean) => Promise<void> | void;
+  sweepIntervalMs?: number;
+  onDispatchError?: (task: ScheduledTask, error: unknown) => Promise<void> | void;
+}
+
+// Keep independent agents/workspaces concurrent. A failed operation rejects only its own caller.
+function serial<T>(queue: Queue, key: string, run: () => Promise<T>): Promise<T> {
+  const result = (queue.get(key) ?? Promise.resolve()).then(run);
+  const release = () => {
+    if (queue.get(key) === tail) queue.delete(key);
+  };
+  const tail = result.then(release, release);
+  queue.set(key, tail);
+  return result;
 }
 
 export class TaskScheduler {
-  private jobs = new Map<string, ActiveJob>();
-  private pendingDispatches: ScheduledTask[] = [];
-  private counter = 0;
-  private paseoClient: PaseoApi | null = null;
-  private agentsDir: string;
-  private gracePeriodMs: number;
-  private customWorkspaceLabelSetter?: (workspaceId: string, assigned: boolean) => Promise<void> | void;
-  public onTasksChange?: (agentId?: string) => void;
+  private readonly jobs = new Map<string, Job>();
+  private readonly inFlight = new Set<Job>();
+  private readonly writes: Queue = new Map();
+  private readonly labels: Queue = new Map();
+  private readonly listeners = new Set<Listener>();
+  private readonly dir: string;
+  private ready?: Promise<void>;
+  private sweepTimer?: NodeJS.Timeout;
+  private disposed = false;
 
-  constructor(options?: TaskSchedulerOptions) {
-    const paseoHome = process.env.PASEO_HOME || path.join(os.homedir(), ".paseo");
-    this.agentsDir = options?.baseDir || path.join(paseoHome, "plugins-data", "paseo-schedule-submit", "agents");
-    this.gracePeriodMs = options?.gracePeriodMs ?? 5 * 60 * 1000;
-    this.customWorkspaceLabelSetter = options?.workspaceLabelSetter;
+  constructor(private readonly paseo: PaseoApi, private readonly options: Options = {}) {
+    // Preserve the existing installation's pending schedules.
+    const home = process.env.PASEO_HOME || path.join(os.homedir(), ".paseo");
+    this.dir = options.baseDir ?? path.join(home, "plugins-data", "paseo-schedule-submit", "agents");
   }
 
-  setPaseoClient(client: PaseoApi) {
-    this.paseoClient = client;
-    this.flushPendingDispatches();
+  private file(agentId: string) {
+    return path.join(this.dir, encodeURIComponent(agentId) + ".json");
   }
 
-  getAgentsDir(): string {
-    return this.agentsDir;
+  init(): Promise<void> {
+    return this.ready ??= this.load();
   }
 
-  private getAgentFilePath(agentId: string): string {
-    return path.join(this.agentsDir, `${encodeURIComponent(agentId)}.json`);
-  }
-
-  async init(client?: PaseoApi): Promise<void> {
-    if (client) {
-      this.setPaseoClient(client);
-    }
-
-    try {
-      await fs.mkdir(this.agentsDir, { recursive: true });
-      const entries = await fs.readdir(this.agentsDir, { withFileTypes: true });
-      const jsonFiles = entries.filter((e) => e.isFile() && e.name.endsWith(".json"));
-
-      for (const file of jsonFiles) {
-        const filePath = path.join(this.agentsDir, file.name);
-        try {
-          const raw = await fs.readFile(filePath, "utf-8");
-          const tasks: ScheduledTask[] = JSON.parse(raw);
-          if (!Array.isArray(tasks) || tasks.length === 0) {
-            await fs.unlink(filePath).catch(() => {});
-            continue;
-          }
-
-          const agentId = tasks[0].agentId;
-          let hasExpired = false;
-
-          for (const task of tasks) {
-            const targetTime = new Date(task.triggerAt).getTime();
-            const now = Date.now();
-            const remainingMs = targetTime - now;
-
-            if (remainingMs > 0) {
-              this.scheduleJob(task, remainingMs);
-            } else if (now - targetTime <= this.gracePeriodMs) {
-              console.log(`[paseo-schedule-submit] Task [${task.id}] in grace period, dispatching immediately`);
-              await this.executeOrQueue(task);
-              hasExpired = true;
-            } else {
-              console.warn(`[paseo-schedule-submit] Task [${task.id}] expired during downtime (> ${this.gracePeriodMs}ms), skipping`);
-              hasExpired = true;
-            }
-          }
-
-          if (hasExpired) {
-            await this.persistAgentTasks(agentId);
-          }
-        } catch (fileErr) {
-          console.error(`[paseo-schedule-submit] Failed to load agent task file [${file.name}]:`, fileErr);
+  private async load() {
+    await fs.mkdir(this.dir, { recursive: true });
+    const tasks = new Map<string, ScheduledTask>();
+    const workspaces = new Set<string>();
+    // Validate the entire store before arming anything. All writes wait for this same promise.
+    for (const name of await fs.readdir(this.dir)) {
+      if (this.disposed) return;
+      if (!name.endsWith(".json")) continue;
+      const file = path.join(this.dir, name);
+      const raw = await fs.readFile(file, "utf8");
+      for (const task of scheduledTaskSchema.array().parse(JSON.parse(raw))) {
+        if (this.file(task.agentId) !== file || tasks.has(task.id)) {
+          throw new Error(`Inconsistent schedule in ${file}`);
         }
-      }
-
-      // 恢复完成后同步所有涉及到的工作区标签
-      const allWorkspaces = new Set<string>();
-      for (const job of this.jobs.values()) {
-        if (job.task.workspaceId) allWorkspaces.add(job.task.workspaceId);
-      }
-      for (const task of this.pendingDispatches) {
-        if (task.workspaceId) allWorkspaces.add(task.workspaceId);
-      }
-      for (const wsId of allWorkspaces) {
-        await this.updateWorkspaceLabel(wsId);
-      }
-    } catch (err: any) {
-      if (err.code !== "ENOENT") {
-        console.error("[paseo-schedule-submit] Failed to initialize task storage:", err);
+        tasks.set(task.id, task);
+        if (task.workspaceId) workspaces.add(task.workspaceId);
       }
     }
+    if (this.disposed) return;
+    for (const task of tasks.values()) this.add(task);
+    this.syncSweep();
+    for (const id of workspaces) this.syncLabel(id);
   }
 
-  private scheduleJob(task: ScheduledTask, delayMs: number) {
-    const timer = setTimeout(async () => {
-      this.jobs.delete(task.id);
-      await this.persistAgentTasks(task.agentId);
-      this.onTasksChange?.(task.agentId);
-      if (task.workspaceId) {
-        await this.updateWorkspaceLabel(task.workspaceId);
-      }
-      await this.executeOrQueue(task);
-    }, delayMs);
-
-    this.jobs.set(task.id, { task, timer });
+  list(agentId: string): ScheduledTask[] {
+    return [...this.jobs.values()].filter(j => j.task.agentId === agentId).map(j => j.task);
   }
 
-  private async executeOrQueue(task: ScheduledTask): Promise<void> {
-    if (this.paseoClient) {
-      await this.dispatchTask(task, this.paseoClient);
+  subscribeTasksChange(listener: Listener) {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  }
+
+  async create(agentId: string, delayOrTime: string, content: string, workspaceId?: string, triggerAt?: string) {
+    const now = Date.now();
+    let target: number;
+    if (isDuration(delayOrTime)) {
+      const parsed = parseTargetTime(delayOrTime, new Date(now));
+      if (!parsed.valid) throw new Error(parsed.error);
+      target = parsed.targetDate.getTime();
     } else {
-      console.log(`[paseo-schedule-submit] Paseo client not ready, queuing task [${task.id}] for agent [${task.agentId}]`);
-      this.pendingDispatches.push(task);
-    }
-  }
-
-  private async flushPendingDispatches(): Promise<void> {
-    if (!this.paseoClient || this.pendingDispatches.length === 0) return;
-    const tasksToDispatch = [...this.pendingDispatches];
-    this.pendingDispatches = [];
-    for (const task of tasksToDispatch) {
-      await this.dispatchTask(task, this.paseoClient);
-    }
-  }
-
-  private async dispatchTask(task: ScheduledTask, client: PaseoApi): Promise<void> {
-    try {
-      console.log(`[paseo-schedule-submit] Triggered task [${task.id}] for agent [${task.agentId}]`);
-      await client.agents.ref(task.agentId).send(task.content);
-    } catch (err: any) {
-      console.error(`[paseo-schedule-submit] Task [${task.id}] execution failed:`, err?.message || err);
-    }
-  }
-
-  private async persistAgentTasks(agentId: string): Promise<void> {
-    const activeTasks = Array.from(this.jobs.values())
-      .filter((j) => j.task.agentId === agentId)
-      .map((j) => j.task);
-
-    const filePath = this.getAgentFilePath(agentId);
-    if (activeTasks.length === 0) {
-      try {
-        await fs.unlink(filePath);
-      } catch (err: any) {
-        if (err.code !== "ENOENT") {
-          console.error(`[paseo-schedule-submit] Failed to remove empty task file for agent [${agentId}]:`, err);
-        }
-      }
-      return;
-    }
-
-    try {
-      await fs.mkdir(this.agentsDir, { recursive: true });
-      const tempPath = `${filePath}.${Date.now()}_${Math.random().toString(36).slice(2)}.tmp`;
-      await fs.writeFile(tempPath, JSON.stringify(activeTasks, null, 2), "utf-8");
-      await fs.rename(tempPath, filePath);
-    } catch (err) {
-      console.error(`[paseo-schedule-submit] Failed to write task file for agent [${agentId}]:`, err);
-    }
-  }
-
-  async archiveAgent(agentId: string): Promise<void> {
-    const affectedWorkspaces = new Set<string>();
-
-    for (const [id, job] of this.jobs.entries()) {
-      if (job.task.agentId === agentId) {
-        clearTimeout(job.timer);
-        this.jobs.delete(id);
-        if (job.task.workspaceId) {
-          affectedWorkspaces.add(job.task.workspaceId);
-        }
+      if (!triggerAt) throw new Error("Clock times require an ISO timestamp with a time zone");
+      target = Date.parse(timestamp.parse(triggerAt));
+      if (!Number.isFinite(target) || target <= now || target - now > MAX_TIMEOUT_MS) {
+        throw new Error("Scheduled time must be in the future and within the timer limit");
       }
     }
 
-    this.pendingDispatches = this.pendingDispatches.filter((t) => {
-      if (t.agentId === agentId) {
-        if (t.workspaceId) affectedWorkspaces.add(t.workspaceId);
-        return false;
-      }
-      return true;
-    });
-
-    const filePath = this.getAgentFilePath(agentId);
-    try {
-      await fs.unlink(filePath);
-    } catch (err: any) {
-      if (err.code !== "ENOENT") {
-        console.error(`[paseo-schedule-submit] Failed to delete task file for archived agent [${agentId}]:`, err);
-      }
-    }
-
-    this.onTasksChange?.(agentId);
-    for (const wsId of affectedWorkspaces) {
-      await this.updateWorkspaceLabel(wsId);
-    }
-  }
-
-  async create(agentId: string, delayOrTime: string, content: string, workspaceId?: string, paseoOverride?: PaseoApi): Promise<ScheduledTask> {
-    const parsed = parseTargetTime(delayOrTime);
-    if (!parsed.valid) {
-      throw new Error(parsed.error);
-    }
-
-    if (paseoOverride) {
-      this.setPaseoClient(paseoOverride);
-    }
-
-    // 若未传入 workspaceId，尝试通过 PaseoClient 自动解析
-    let resolvedWorkspaceId = workspaceId;
-    if (!resolvedWorkspaceId && this.paseoClient) {
-      try {
-        const refreshed = await this.paseoClient.agents.ref(agentId).refresh();
-        resolvedWorkspaceId = refreshed?.agent.workspaceId ?? undefined;
-      } catch (err: any) {
-        console.warn(`[paseo-schedule-submit] Could not resolve workspaceId for agent [${agentId}]:`, err?.message || err);
-      }
-    }
-
-    const id = `sched_${Date.now()}_${++this.counter}`;
     const task: ScheduledTask = {
-      id,
-      agentId,
-      workspaceId: resolvedWorkspaceId,
-      content,
-      createdAt: new Date().toISOString(),
-      triggerAt: parsed.targetDate.toISOString(),
+      id: "sched_" + randomUUID(), agentId, workspaceId, content,
+      createdAt: new Date(now).toISOString(),
+      triggerAt: new Date(target).toISOString(),
       rawTimeInput: delayOrTime,
     };
-
-    this.scheduleJob(task, parsed.delayMs);
-    await this.persistAgentTasks(agentId);
-    this.onTasksChange?.(agentId);
-
-    if (resolvedWorkspaceId) {
-      await this.updateWorkspaceLabel(resolvedWorkspaceId);
-    }
-
+    await this.update(agentId, tasks => [...tasks, task]);
     return task;
   }
 
-  list(agentId?: string): ScheduledTask[] {
-    const allJobs = Array.from(this.jobs.values()).map((j) => j.task);
-    const allPending = this.pendingDispatches;
-    const combined = [...allJobs, ...allPending];
-    if (!agentId) return combined;
-    return combined.filter((t) => t.agentId === agentId);
+  async cancel(id: string): Promise<boolean> {
+    await this.init();
+    const job = this.jobs.get(id);
+    if (!job || this.inFlight.has(job)) return false;
+    return this.update(job.task.agentId, tasks =>
+      tasks.includes(job.task) ? tasks.filter(t => t !== job.task) : null);
   }
 
-  async cancel(taskId: string): Promise<boolean> {
-    let cancelledTask: ScheduledTask | undefined;
-
-    const job = this.jobs.get(taskId);
-    if (job) {
-      clearTimeout(job.timer);
-      this.jobs.delete(taskId);
-      cancelledTask = job.task;
+  async archiveAgent(agentId: string) {
+    // Revoke permission to send immediately, even while refresh() is pending.
+    for (const job of this.inFlight) {
+      if (job.task.agentId === agentId) this.inFlight.delete(job);
     }
-
-    const pendingIndex = this.pendingDispatches.findIndex((t) => t.id === taskId);
-    if (pendingIndex !== -1) {
-      cancelledTask = this.pendingDispatches[pendingIndex];
-      this.pendingDispatches.splice(pendingIndex, 1);
-    }
-
-    if (!cancelledTask) return false;
-
-    await this.persistAgentTasks(cancelledTask.agentId);
-    this.onTasksChange?.(cancelledTask.agentId);
-
-    if (cancelledTask.workspaceId) {
-      await this.updateWorkspaceLabel(cancelledTask.workspaceId);
-    }
-
-    return true;
+    await this.update(agentId, () => []);
   }
 
-  getActiveTaskCountForWorkspace(workspaceId: string): number {
-    let count = 0;
-    for (const job of this.jobs.values()) {
-      if (job.task.workspaceId === workspaceId) count++;
-    }
-    for (const task of this.pendingDispatches) {
-      if (task.workspaceId === workspaceId) count++;
-    }
-    return count;
-  }
+  private update(agentId: string, change: (tasks: ScheduledTask[]) => ScheduledTask[] | null) {
+    return serial(this.writes, agentId, async () => {
+      await this.init();
+      if (this.disposed) throw new Error("Scheduler stopped");
+      const previous = this.list(agentId);
+      const next = change(previous);
+      if (!next) return false;
 
-  async updateWorkspaceLabel(workspaceId: string): Promise<void> {
-    const count = this.getActiveTaskCountForWorkspace(workspaceId);
-    const assigned = count > 0;
-    await this.setWorkspaceLabel(workspaceId, assigned);
-  }
-
-  async setWorkspaceLabel(workspaceId: string, assigned: boolean): Promise<void> {
-    console.log(`[paseo-schedule-submit] Setting workspace label: workspaceId=${workspaceId}, assigned=${assigned}`);
-
-    if (this.customWorkspaceLabelSetter) {
-      await this.customWorkspaceLabelSetter(workspaceId, assigned);
-      return;
-    }
-
-    if (typeof process !== "undefined" && typeof process.send === "function") {
-      try {
-        const payload = {
-          type: "session",
-          message: {
-            type: "workspace.label.assignment.set.request",
-            requestId: `req_label_${Date.now()}_${Math.random().toString(36).slice(2)}`,
-            workspaceId,
-            label: {
-              name: "schedule",
-              color: "blue",
-            },
-            assigned,
-          },
-        };
-        process.send({
-          type: "paseo_frame",
-          data: JSON.stringify(payload),
-          isBinary: false,
-        });
-        console.log(`[paseo-schedule-submit] Dispatched workspace label frame for [${workspaceId}] (assigned=${assigned})`);
-      } catch (err) {
-        console.error(`[paseo-schedule-submit] Failed to send workspace label frame for workspace [${workspaceId}]:`, err);
+      // Commit to disk first. If it fails, the old jobs and their timers remain intact.
+      await this.persist(agentId, next);
+      if (this.disposed) return true;
+      for (const task of previous) {
+        if (next.includes(task)) continue;
+        clearTimeout(this.jobs.get(task.id)?.timer);
+        this.jobs.delete(task.id);
       }
-    } else {
-      console.warn(`[paseo-schedule-submit] process.send is not available in current environment`);
+      for (const task of next) {
+        if (!previous.includes(task)) this.add(task);
+      }
+      this.syncSweep();
+      const workspaces = new Set([...previous, ...next].map(t => t.workspaceId));
+      for (const id of workspaces) if (id) this.syncLabel(id);
+      for (const listener of this.listeners) {
+        try { listener(agentId); }
+        catch (err) { console.error(log, "Task listener failed", err); }
+      }
+      return true;
+    });
+  }
+
+  private async persist(agentId: string, tasks: ScheduledTask[]) {
+    const file = this.file(agentId);
+    if (!tasks.length) return fs.rm(file, { force: true });
+
+    const tmp = file + "." + randomUUID() + ".tmp";
+    try {
+      await fs.writeFile(tmp, JSON.stringify(tasks, null, 2), { mode: 0o600 });
+      await fs.rename(tmp, file);
+    } catch (err) {
+      await fs.rm(tmp, { force: true }).catch(() => {});
+      throw err;
     }
   }
 
-  dispose() {
-    for (const job of this.jobs.values()) {
-      clearTimeout(job.timer);
+  private add(task: ScheduledTask) {
+    const job: Job = { task, due: Date.parse(task.retryAt ?? task.triggerAt) };
+    this.jobs.set(task.id, job);
+    if (!isFailed(task)) this.arm(job);
+  }
+
+  private arm(job: Job) {
+    clearTimeout(job.timer);
+    const delay = Math.min(MAX_TIMEOUT_MS, Math.max(0, job.due - Date.now()));
+    job.timer = setTimeout(() => void this.fireJob(job), delay);
+  }
+
+  private syncSweep() {
+    if (![...this.jobs.values()].some(j => j.timer)) {
+      clearInterval(this.sweepTimer);
+      this.sweepTimer = undefined;
+    } else if (!this.sweepTimer) {
+      this.sweepTimer = setInterval(() => {
+        const now = Date.now();
+        for (const job of this.jobs.values()) {
+          if (job.timer && job.due <= now) void this.fireJob(job);
+        }
+      }, this.options.sweepIntervalMs ?? 15_000);
+      this.sweepTimer.unref?.();
     }
+  }
+
+  private async fireJob(job: Job) {
+    const { task } = job;
+    const { agentId, id } = task;
+    if (this.disposed || !job.timer || this.jobs.get(id) !== job || this.inFlight.has(job)) return;
+    if (Date.now() < job.due) return this.arm(job);
+    clearTimeout(job.timer);
+    job.timer = undefined;
+    this.inFlight.add(job);
+    const current = () => this.inFlight.has(job) && this.jobs.get(id) === job && !this.disposed;
+
+    try {
+      // Let an earlier cancel/archive commit first. No disk lock is held during network I/O.
+      await this.writes.get(agentId);
+      if (!current()) return;
+      const failure = await this.attempt(job);
+      if (!current() || job.timer) return; // Archived, disposed, or rearmed after a clock change.
+      const committed = await this.update(agentId, tasks => {
+        if (!current()) return null;
+        return failure
+          ? tasks.map(t => t === task ? failure.replacement : t)
+          : tasks.filter(t => t !== task);
+      });
+      if (committed && failure && isFailed(failure.replacement)) this.reportFailure(task, failure.error);
+    } catch (err) {
+      // A failed disk commit leaves the original durable record. Do not send again in a loop.
+      console.error(log, "Could not commit delivery result", id, err);
+      if (current()) this.reportFailure(task, err);
+    } finally {
+      this.inFlight.delete(job);
+      this.syncSweep();
+    }
+  }
+
+  private async attempt(job: Job) {
+    const { task, due } = job;
+    const { id, agentId } = task;
+    const expired = () => Date.now() - due > (this.options.gracePeriodMs ?? 300_000);
+
+    if (!expired()) {
+      try {
+        const agent = this.paseo.agents.ref(agentId);
+        const snapshot = await agent.refresh();
+        if (!this.inFlight.has(job)) return;
+        if (!snapshot || snapshot.agent.id !== agentId) throw new Error("Agent unavailable");
+        if (snapshot.agent.archivedAt) {
+          await this.archiveAgent(agentId).catch(err => console.error(log, "Archive cleanup failed", agentId, err));
+          return;
+        }
+        if (Date.now() < due) return this.arm(job);
+        if (!expired()) {
+          await agent.send(task.content, { activeTurnBehavior: "queue", messageId: id });
+          console.log(log, "Accepted by daemon", id);
+          return;
+        }
+      } catch (error) {
+        if (!this.inFlight.has(job)) return;
+        const attempts = (task.attempts ?? 0) + 1;
+        const delay = retryDelays[attempts - 1];
+        const retryAt = delay === undefined ? undefined : new Date(Date.now() + delay).toISOString();
+        console.error(log, "Delivery attempt failed", id, attempts, error);
+        return { replacement: { ...task, attempts, retryAt }, error };
+      }
+    }
+
+    console.warn(log, "Skipped expired task", id);
+    if (task.attempts) {
+      return {
+        replacement: { ...task, retryAt: undefined },
+        error: new Error("Delivery retry expired during downtime"),
+      };
+    }
+  }
+
+  private reportFailure(task: ScheduledTask, error: unknown) {
+    if (this.disposed) return;
+    void Promise.resolve().then(() => this.options.onDispatchError?.(task, error))
+      .catch(err => console.error(log, "Failure notification failed", err));
+  }
+
+  private syncLabel(workspaceId: string) {
+    void serial(this.labels, workspaceId, async () => {
+      if (this.disposed) return;
+      const assigned = [...this.jobs.values()].some(j =>
+        j.task.workspaceId === workspaceId && !isFailed(j.task));
+      await this.paseo.workspaces.ref(workspaceId).setLabel("schedule", { assigned, color: "blue" });
+    }).catch(err => console.error(log, "Workspace label update failed", workspaceId, err));
+  }
+
+  async dispose() {
+    this.disposed = true;
+    clearInterval(this.sweepTimer);
+    for (const job of this.jobs.values()) clearTimeout(job.timer);
     this.jobs.clear();
-    this.pendingDispatches = [];
+    this.inFlight.clear();
+    this.listeners.clear();
+    await Promise.all(this.writes.values());
   }
 }

@@ -1,208 +1,426 @@
+import assert from "node:assert/strict";
 import fs from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import type { PluginServerContext } from "@getpaseo/plugin/server";
+import contribute from "../index.server";
 import { TaskScheduler } from "../server/scheduler";
+import { cancelTaskRpc, createTaskRpc, isFailed, listTasksRpc, tasksSubscription, type ScheduledTask } from "../shared/contracts";
+import { MAX_TIMEOUT_MS } from "../shared/time";
 
-function assert(condition: boolean, msg: string) {
-  if (!condition) throw new Error("Assertion failed: " + msg);
+function gate() {
+  let open!: () => void;
+  const wait = new Promise<void>(resolve => { open = resolve; });
+  return { wait, open };
 }
 
-function delay(ms: number) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+async function until(check: () => boolean) {
+  for (let i = 0; i < 400; i++) {
+    if (check()) return;
+    await sleep(5);
+  }
+  assert.fail("Timed out waiting for " + check);
 }
 
-async function runTests() {
-  const testBaseDir = path.join(os.tmpdir(), `paseo-test-${Date.now()}-${Math.random().toString(36).slice(2)}`);
-  await fs.mkdir(testBaseDir, { recursive: true });
-
-  try {
-    const sentMessages: Array<{ agentId: string; content: string }> = [];
-
-    const mockPaseo: any = {
-      agents: {
-        ref(agentId: string) {
-          return {
-            send: async (content: string) => {
-              sentMessages.push({ agentId, content });
-            },
-            refresh: async () => {
-              return { agent: { id: agentId, workspaceId: "ws_default" } };
-            },
-          };
+function fixture(dir: string) {
+  const sent: { text: string; messageId: string; activeTurnBehavior: string }[] = [];
+  const labels: [string, boolean][] = [];
+  const failures: string[] = [];
+  const hooks = {
+    refresh: async () => false,
+    send: async () => {},
+    label: async () => {},
+  };
+  const api = {
+    agents: {
+      ref: (id: string) => ({
+        refresh: async () => ({
+          agent: { id, workspaceId: "ws", archivedAt: await hooks.refresh() ? "archived" : null },
+        }),
+        send: async (text: string, options: { messageId: string; activeTurnBehavior: string }) => {
+          sent.push({ text, ...options });
+          await hooks.send();
         },
-      },
-    };
+      }),
+    },
+    workspaces: {
+      ref: (id: string) => ({
+        setLabel: async (name: string, options: { assigned: boolean; color: string }) => {
+          assert.equal(name, "schedule");
+          assert.equal(options.color, "blue");
+          labels.push([id, options.assigned]);
+          await hooks.label();
+        },
+      }),
+    },
+  } as unknown as PluginServerContext["paseo"];
 
-    console.log("--- Test 1: Basic Create, List, and File Persistence ---");
-    const scheduler1 = new TaskScheduler({ baseDir: testBaseDir });
-    scheduler1.setPaseoClient(mockPaseo);
-
-    const task1 = await scheduler1.create("agent_alpha", "2h", "Message for Alpha");
-    assert(task1.agentId === "agent_alpha", "agentId should match");
-    assert(task1.content === "Message for Alpha", "content should match");
-
-    const list1 = scheduler1.list("agent_alpha");
-    assert(list1.length === 1, "task list length should be 1");
-
-    // 检查是否在磁盘生成了 agent 独立文件
-    const alphaFilePath = path.join(testBaseDir, `${encodeURIComponent("agent_alpha")}.json`);
-    const fileExists = await fs.access(alphaFilePath).then(() => true).catch(() => false);
-    assert(fileExists === true, "agent_alpha.json file should exist on disk");
-
-    const rawFileContent = await fs.readFile(alphaFilePath, "utf-8");
-    const parsedFileTasks = JSON.parse(rawFileContent);
-    assert(parsedFileTasks.length === 1, "persisted file should have 1 task");
-    assert(parsedFileTasks[0].id === task1.id, "persisted task ID should match");
-
-    console.log("--- Test 2: Cancel Task and Auto-delete Empty File ---");
-    const cancelled = await scheduler1.cancel(task1.id);
-    assert(cancelled === true, "cancellation should succeed");
-    assert(scheduler1.list("agent_alpha").length === 0, "list should be empty after cancel");
-
-    const fileAfterCancel = await fs.access(alphaFilePath).then(() => true).catch(() => false);
-    assert(fileAfterCancel === false, "file should be removed after all tasks are cancelled");
-    scheduler1.dispose();
-
-    console.log("--- Test 3: Archive Agent Deletes File and Cancels Timers ---");
-    const scheduler2 = new TaskScheduler({ baseDir: testBaseDir });
-    scheduler2.setPaseoClient(mockPaseo);
-
-    const taskToArchive = await scheduler2.create("agent_to_archive", "1h", "Never to be sent");
-    const archiveFilePath = path.join(testBaseDir, `${encodeURIComponent("agent_to_archive")}.json`);
-    assert((await fs.access(archiveFilePath).then(() => true).catch(() => false)) === true, "file should exist before archive");
-
-    await scheduler2.archiveAgent("agent_to_archive");
-    assert(scheduler2.list("agent_to_archive").length === 0, "jobs should be cleared in memory");
-    assert((await fs.access(archiveFilePath).then(() => true).catch(() => false)) === false, "file should be deleted after archive");
-    scheduler2.dispose();
-
-    console.log("--- Test 4: Daemon Restart - Auto Recovery and Execution ---");
-    // 模拟 Daemon 退出前创建两个短时任务
-    const preRestartScheduler = new TaskScheduler({ baseDir: testBaseDir });
-    preRestartScheduler.setPaseoClient(mockPaseo);
-    // 设为 200ms 后触发
-    const quickTask = await preRestartScheduler.create("agent_quick", "1s", "Quick message");
-    // 手工将磁盘上该任务的 triggerAt 改为 150ms 之后，便于模拟快速重启到期
-    const quickFilePath = path.join(testBaseDir, `${encodeURIComponent("agent_quick")}.json`);
-    const futureTime = new Date(Date.now() + 150).toISOString();
-    await fs.writeFile(quickFilePath, JSON.stringify([{ ...quickTask, triggerAt: futureTime }]), "utf-8");
-
-    // 释放旧调度器（模拟 Daemon 进程关闭）
-    preRestartScheduler.dispose();
-
-    // 启动全新调度器（模拟 Daemon 重启），并进行 init 恢复
-    const restoredScheduler = new TaskScheduler({ baseDir: testBaseDir });
-    await restoredScheduler.init(mockPaseo);
-
-    // 验证任务被恢复到内存中
-    const restoredList = restoredScheduler.list("agent_quick");
-    assert(restoredList.length === 1, "task should be recovered into scheduler");
-    assert(restoredList[0].id === quickTask.id, "recovered task id should match");
-
-    // 等待 250ms，验证被恢复的任务是否自动触发发送
-    await delay(250);
-    const sentQuick = sentMessages.find((m) => m.content === "Quick message");
-    assert(Boolean(sentQuick), "recovered task should automatically execute and send message");
-    assert(sentQuick?.agentId === "agent_quick", "sent agentId should match");
-
-    // 验证执行完成后磁盘文件已被自动清除
-    const fileAfterExecution = await fs.access(quickFilePath).then(() => true).catch(() => false);
-    assert(fileAfterExecution === false, "file should be cleaned up after execution");
-    restoredScheduler.dispose();
-
-    console.log("--- Test 5: Client Deferred Readiness (Pending Queue) ---");
-    // 模拟 Daemon 启动时尚未连接 client，但任务已经到期
-    const noClientScheduler = new TaskScheduler({ baseDir: testBaseDir });
-    const lateTask = await noClientScheduler.create("agent_late", "0.1s", "Pending message");
-    assert(noClientScheduler.list("agent_late").length === 1, "late task created");
-
-    // 等待任务定时器触发（此时 client 仍是 null）
-    await delay(180);
-    // 验证此时由于没有 client，消息暂未发送
-    assert(!sentMessages.some((m) => m.content === "Pending message"), "message should not be sent yet without client");
-
-    // 模拟前端连接或生命周期触发，注入 PaseoClient
-    noClientScheduler.setPaseoClient(mockPaseo);
-    await delay(50);
-
-    // 验证队列被自动排空并发送成功
-    assert(sentMessages.some((m) => m.content === "Pending message"), "pending task should be flushed immediately when client is ready");
-    noClientScheduler.dispose();
-
-    console.log("--- Test 6: Expired Tasks in Downtime Handling ---");
-    // 测试宽限期外丢弃，宽限期内补发
-    const schedulerDowntime = new TaskScheduler({ baseDir: testBaseDir, gracePeriodMs: 5000 });
-    const expiredAgentFile = path.join(testBaseDir, `${encodeURIComponent("agent_expired")}.json`);
-    const veryOldTask = {
-      id: "sched_very_old",
-      agentId: "agent_expired",
-      content: "Very old content",
-      createdAt: new Date(Date.now() - 60000).toISOString(),
-      triggerAt: new Date(Date.now() - 30000).toISOString(), // 30秒前（超出 5s 宽限期）
-      rawTimeInput: "1s",
-    };
-    const graceTask = {
-      id: "sched_grace",
-      agentId: "agent_expired",
-      content: "Grace content",
-      createdAt: new Date(Date.now() - 5000).toISOString(),
-      triggerAt: new Date(Date.now() - 2000).toISOString(), // 2秒前（在 5s 宽限期内）
-      rawTimeInput: "1s",
-    };
-    await fs.writeFile(expiredAgentFile, JSON.stringify([veryOldTask, graceTask]), "utf-8");
-
-    sentMessages.length = 0; // 清空历史
-    await schedulerDowntime.init(mockPaseo);
-
-    // 宽限期内的应补发
-    assert(sentMessages.some((m) => m.content === "Grace content"), "grace task should be dispatched immediately");
-    // 超期的应被丢弃
-    assert(!sentMessages.some((m) => m.content === "Very old content"), "very old task should be dropped");
-    schedulerDowntime.dispose();
-
-    console.log("--- Test 7: Workspace Label Assignment & Auto-Clear When Count is 0 ---");
-    const labelEvents: Array<{ workspaceId: string; assigned: boolean }> = [];
-    const schedulerLabel = new TaskScheduler({
-      baseDir: testBaseDir,
-      workspaceLabelSetter: (wsId, assigned) => {
-        labelEvents.push({ workspaceId: wsId, assigned });
-      },
+  const schedulers: TaskScheduler[] = [];
+  const make = (sweepIntervalMs = 5) => {
+    const scheduler = new TaskScheduler(api, {
+      baseDir: dir,
+      sweepIntervalMs,
+      onDispatchError(task) { failures.push(task.id); },
     });
-    schedulerLabel.setPaseoClient(mockPaseo);
+    schedulers.push(scheduler);
+    return scheduler;
+  };
+  const file = path.join(dir, "a.json");
+  const disk = async (): Promise<ScheduledTask[]> => JSON.parse(await fs.readFile(file, "utf8"));
+  const missing = async () => assert.rejects(fs.access(file), { code: "ENOENT" });
+  return { dir, make, file, disk, missing, api, hooks, sent, labels, failures,
+    dispose: () => Promise.all(schedulers.map(scheduler => scheduler.dispose())) };
+}
 
-    // 1. 创建第一个任务 -> 打上 schedule 标签 (assigned: true)
-    const wsTask1 = await schedulerLabel.create("agent_ws_1", "1h", "Task 1", "ws_100");
-    assert(labelEvents.length === 1, "should emit 1 label event");
-    assert(labelEvents[0].workspaceId === "ws_100" && labelEvents[0].assigned === true, "should assign schedule label to ws_100");
-
-    // 2. 创建同一个工作区的第二个任务 -> 依然保持 assigned: true
-    const wsTask2 = await schedulerLabel.create("agent_ws_2", "1h", "Task 2", "ws_100");
-    assert(labelEvents.length === 2, "should emit label update for task 2");
-    assert(labelEvents[1].workspaceId === "ws_100" && labelEvents[1].assigned === true, "should maintain schedule label on ws_100");
-
-    // 3. 取消第一个任务 -> 剩余任务数 > 0，依然 assigned: true
-    await schedulerLabel.cancel(wsTask1.id);
-    assert(labelEvents[labelEvents.length - 1].assigned === true, "label should still be true since task 2 remains");
-
-    // 4. 取消第二个任务（任务数归 0）-> 自动清空 schedule 标签 (assigned: false)
-    await schedulerLabel.cancel(wsTask2.id);
-    assert(labelEvents[labelEvents.length - 1].assigned === false, "label should be removed (assigned: false) when count reaches 0");
-
-    // 5. 测试任务到期自动清空标签
-    const wsQuickTask = await schedulerLabel.create("agent_ws_quick", "0.1s", "Quick task", "ws_200");
-    assert(labelEvents[labelEvents.length - 1].workspaceId === "ws_200" && labelEvents[labelEvents.length - 1].assigned === true, "ws_200 assigned");
-    await delay(180); // 等待触发
-    assert(labelEvents[labelEvents.length - 1].workspaceId === "ws_200" && labelEvents[labelEvents.length - 1].assigned === false, "ws_200 label cleared after task execution");
-
-    schedulerLabel.dispose();
-
-    console.log("All scheduler persistence and recovery tests passed successfully!");
+let now = Date.parse("2026-12-31T12:00:00Z");
+async function test(name: string, run: (f: ReturnType<typeof fixture>) => Promise<void>) {
+  const dir = await fs.mkdtemp(path.resolve("test/.schedules-"));
+  const f = fixture(dir);
+  const realNow = Date.now;
+  Date.now = () => now;
+  try {
+    await run(f);
+    console.log("PASS", name);
   } finally {
-    await fs.rm(testBaseDir, { recursive: true, force: true }).catch(() => {});
+    Date.now = realNow;
+    await f.dispose();
+    await fs.rm(dir, { recursive: true, force: true });
   }
 }
 
-runTests().catch((err) => {
-  console.error("Test failed:", err);
-  process.exit(1);
+async function main() {
+  await test("concurrent creation, same deadline, subscriber cleanup", async f => {
+    const scheduler = f.make();
+    const counts: number[] = [];
+    const stop = scheduler.subscribeTasksChange(id => counts.push(scheduler.list(id).length));
+    const tasks = await Promise.all(["A", "B", "C"].map(msg => scheduler.create("a", "1h", msg, "ws")));
+    assert.deepEqual(await f.disk(), tasks);
+    assert.deepEqual(counts, [1, 2, 3]);
+    stop();
+    now += 3600000;
+    await until(() => scheduler.list("a").length === 0);
+    await f.missing();
+    assert.deepEqual(counts, [1, 2, 3]);
+    assert.deepEqual(f.sent.map(s => s.messageId).sort(), tasks.map(t => t.id).sort());
+    assert(f.sent.every(s => s.activeTurnBehavior === "queue"));
+    assert.equal(await scheduler.cancel(tasks[0].id), false);
+    await until(() => f.labels.at(-1)?.[1] === false);
+  });
+
+  await test("archive follows pending writes, workspace label spans multiple agents", async f => {
+    const scheduler = f.make();
+    const b = await scheduler.create("b", "2h", "B", "ws");
+    await Promise.all([scheduler.create("a", "1h", "A", "ws"), scheduler.archiveAgent("a")]);
+    await f.missing();
+    assert.equal(scheduler.list("a").length, 0);
+    assert.equal(f.labels.at(-1)?.[1], true);
+    assert.equal(await scheduler.cancel(b.id), true);
+    await until(() => f.labels.at(-1)?.[1] === false);
+  });
+
+  await test("acceptance precedes deletion, label does not block, timer and sweep fire once", async f => {
+    const send = gate(), label = gate();
+    f.hooks.send = () => send.wait;
+    f.hooks.label = () => label.wait;
+    const scheduler = f.make();
+    const task = await scheduler.create("a", "0.02s", "once", "ws");
+    now += 20;
+    await until(() => f.sent.length === 1);
+    await sleep(40);
+    assert.equal(await scheduler.cancel(task.id), false);
+    assert.deepEqual(await f.disk(), [task]);
+    assert.deepEqual(scheduler.list("a"), [task]);
+    send.open();
+    await until(() => !scheduler.list("a").length);
+    await f.missing();
+    assert.equal(f.sent.length, 1);
+    label.open();
+    await until(() => f.labels.at(-1)?.[1] === false);
+  });
+
+  await test("bounded retries, stable ID across restart, terminal failure retained", async f => {
+    f.hooks.send = async () => { throw new Error("simulated rejection"); };
+    let scheduler = f.make();
+    const task = await scheduler.create("a", "1s", "retry", "ws");
+    now += 1000;
+    await until(() => scheduler.list("a")[0]?.attempts === 1);
+    assert.equal((await f.disk())[0].id, task.id);
+    scheduler.dispose();
+    scheduler = f.make();
+    await scheduler.init();
+    now += 5000;
+    await until(() => scheduler.list("a")[0]?.attempts === 2);
+    now += 30000;
+    await until(() => f.failures.length === 1);
+    assert.deepEqual(f.sent.map(x => x.messageId), [task.id, task.id, task.id]);
+    assert(isFailed((await f.disk())[0]));
+    assert.deepEqual(f.failures, [task.id]);
+    scheduler.dispose();
+    scheduler = f.make();
+    await scheduler.init();
+    now += 600000;
+    await sleep(30);
+    assert.equal(f.sent.length, 3);
+    assert(isFailed(scheduler.list("a")[0]));
+    assert.equal(await scheduler.cancel(task.id), true);
+    await f.missing();
+  });
+
+  await test("overdue retry becomes a retained failure after sleep", async f => {
+    const scheduler = f.make();
+    f.hooks.send = async () => { throw new Error("offline before sleep"); };
+    const task = await scheduler.create("a", "1s", "retry expired", "ws");
+    now += 1000;
+    await until(() => scheduler.list("a")[0]?.attempts === 1);
+    now += 305001;
+    await until(() => f.failures.length === 1);
+    assert.deepEqual(f.failures, [task.id]);
+    assert.equal(f.sent.length, 1);
+    assert(isFailed((await f.disk())[0]));
+  });
+
+  await test("transient failure recovers without early retry", async f => {
+    f.hooks.send = async () => { if (f.sent.length === 1) throw new Error("offline"); };
+    const scheduler = f.make();
+    const task = await scheduler.create("a", "1s", "recover");
+    now += 1000;
+    await until(() => scheduler.list("a")[0]?.attempts === 1);
+    now += 4999;
+    await sleep(20);
+    assert.equal(f.sent.length, 1);
+    now++;
+    await until(() => scheduler.list("a").length === 0);
+    assert.deepEqual(f.sent.map(m => m.messageId), [task.id, task.id]);
+    assert.equal(f.failures.length, 0);
+    await f.missing();
+  });
+
+  await test("archive during refresh and already archived snapshot both prevent send", async f => {
+    const refresh = gate(), started = gate();
+    f.hooks.refresh = async () => { started.open(); await refresh.wait; return false; };
+    const scheduler = f.make();
+    await scheduler.create("a", "1s", "blocked");
+    now += 1000;
+    await started.wait;
+    await scheduler.archiveAgent("a");
+    refresh.open();
+    await f.missing();
+    f.hooks.refresh = async () => true;
+    await scheduler.create("a", "1s", "archived");
+    now += 1000;
+    await until(() => !scheduler.list("a").length);
+    assert.equal(f.sent.length, 0);
+    await f.missing();
+  });
+
+  await test("archive after send starts prevents retry or resurrection", async f => {
+    const send = gate();
+    f.hooks.send = async () => { await send.wait; throw new Error("late rejection"); };
+    const scheduler = f.make();
+    await scheduler.create("a", "1s", "pending");
+    now += 1000;
+    await until(() => f.sent.length === 1);
+    await scheduler.archiveAgent("a");
+    send.open();
+    now += 60000;
+    await sleep(25);
+    assert.equal(f.sent.length, 1);
+    assert.equal(scheduler.list("a").length, 0);
+    await f.missing();
+  });
+
+  await test("wall clock rollback rearms timeout", async f => {
+    const scheduler = f.make(60000);
+    await scheduler.create("a", "0.02s", "clock");
+    now -= 20;
+    await sleep(45);
+    assert.equal(f.sent.length, 0);
+    now += 40;
+    await until(() => !scheduler.list("a").length);
+    assert.equal(f.sent.length, 1);
+  });
+
+  await test("startup does not wait on delivery, last label clears after catch-up", async f => {
+    const first = f.make();
+    await first.create("a", "1s", "due", "ws");
+    first.dispose();
+    now += 301000;
+    const send = gate();
+    f.hooks.send = () => send.wait;
+    const scheduler = f.make();
+    await scheduler.init();
+    await until(() => f.sent.length === 1);
+    assert.equal((await f.disk()).length, 1);
+    send.open();
+    await until(() => f.labels.at(-1)?.[1] === false);
+    await f.missing();
+  });
+
+  for (const restart of [false, true]) {
+    await test("past grace period after " + (restart ? "restart" : "sleep"), async f => {
+      let scheduler = f.make();
+      await scheduler.create("a", "1s", "expired", "ws");
+      if (restart) {
+        scheduler.dispose();
+        scheduler = f.make();
+        f.labels.length = 0;
+      }
+      now += 301001;
+      await scheduler.init();
+      await until(() => f.labels.at(-1)?.[1] === false);
+      assert.equal(f.sent.length, 0);
+      await f.missing();
+    });
+  }
+
+  await test("dispose interrupts recovery and in-flight refresh", async f => {
+    const first = f.make();
+    await first.create("a", "1s", "old", "ws");
+    first.dispose();
+    now += 1000;
+    const scheduler = f.make();
+    const loading = scheduler.init();
+    scheduler.dispose();
+    await loading;
+    assert.equal(scheduler.list("a").length, 0);
+    const next = f.make(), refresh = gate(), started = gate();
+    f.hooks.refresh = async () => { started.open(); await refresh.wait; return false; };
+    await next.init();
+    await started.wait;
+    next.dispose();
+    refresh.open();
+    await sleep(25);
+    assert.equal(f.sent.length, 0);
+    assert.equal((await f.disk()).length, 1);
+  });
+
+  await test("invalid store blocks all writes and partial recovery", async f => {
+    await fs.writeFile(f.file, "{");
+    const scheduler = f.make();
+    await assert.rejects(scheduler.init());
+    await assert.rejects(scheduler.create("a", "1s", "must not overwrite"));
+    await assert.rejects(scheduler.archiveAgent("a"));
+    assert.equal(await fs.readFile(f.file, "utf8"), "{");
+  });
+
+  await test("disk errors roll back create, cancel and archive", async f => {
+    const scheduler = f.make();
+    await scheduler.init();
+    await fs.mkdir(f.file);
+    await assert.rejects(scheduler.create("a", "1h", "not committed"));
+    assert.equal(scheduler.list("a").length, 0);
+    assert.deepEqual(await fs.readdir(f.dir), ["a.json"]);
+    await fs.rmdir(f.file);
+    const task = await scheduler.create("a", "1h", "committed");
+    await fs.rename(f.file, f.file + ".bak");
+    await fs.mkdir(f.file);
+    await assert.rejects(scheduler.cancel(task.id));
+    await assert.rejects(scheduler.archiveAgent("a"));
+    assert.deepEqual(scheduler.list("a"), [task]);
+    await fs.rmdir(f.file);
+    await fs.rename(f.file + ".bak", f.file);
+    assert.equal(await scheduler.cancel(task.id), true);
+  });
+
+  await test("accepted task survives failed cleanup with the same daemon deduplication ID", async f => {
+    const scheduler = f.make();
+    const send = gate();
+    f.hooks.send = () => send.wait;
+    const task = await scheduler.create("a", "1s", "durable", "ws");
+    now += 1000;
+    await until(() => f.sent.length === 1);
+    await fs.rename(f.file, f.file + ".bak");
+    await fs.mkdir(f.file);
+    send.open();
+    await until(() => f.failures.length === 1);
+    await fs.rmdir(f.file);
+    await fs.rename(f.file + ".bak", f.file);
+    assert.deepEqual(scheduler.list("a"), [task]);
+    assert.deepEqual(await f.disk(), [task]);
+    await sleep(20);
+    assert.equal(f.sent.length, 1);
+    scheduler.dispose();
+    const restored = f.make();
+    await restored.init();
+    await until(() => !restored.list("a").length);
+    assert.deepEqual(f.sent.map(x => x.messageId), [task.id, task.id]);
+    await f.missing();
+  });
+
+  await test("daemon duration and strict absolute boundaries", async f => {
+    const scheduler = f.make();
+    const absolute = new Date(now + 60000).toISOString();
+    const relative = await scheduler.create("a", "10s", "duration", "ws", absolute);
+    assert.equal(Date.parse(relative.triggerAt), now + 10000);
+    const at = (iso?: string) => scheduler.create("a", "19:30", "absolute", "ws", iso);
+    assert.equal((await at(absolute)).triggerAt, absolute);
+    await assert.rejects(at());
+    await assert.rejects(at(absolute.slice(0, -1)));
+    await assert.rejects(at(new Date(now).toISOString()));
+    await assert.rejects(at(new Date(now - 1).toISOString()));
+    await assert.rejects(at(new Date(now + MAX_TIMEOUT_MS + 1).toISOString()));
+    await at(new Date(now + MAX_TIMEOUT_MS).toISOString());
+  });
+
+  await test("Owner-only contracts, scoped RPC, initial push, unsubscribe and late errors", async f => {
+    for (const contract of [createTaskRpc, cancelTaskRpc, listTasksRpc, tasksSubscription]) {
+      assert.deepEqual(contract.permissions, ["daemon.manage"]);
+    }
+    const previousHome = process.env.PASEO_HOME;
+    process.env.PASEO_HOME = f.dir;
+    type Handler = (input: unknown, context: unknown) => Promise<unknown>;
+    const handlers = new Map<string, Handler>();
+    let archive!: (event: { agent: { id: string } }) => Promise<void>;
+    const cleanup = contribute({
+      paseo: f.api,
+      handle: (contract: { name: string }, callback: Handler) => handlers.set(contract.name, callback),
+      addHook: (name: string, callback: typeof archive) => {
+        assert.equal(name, "agent.archive.after");
+        archive = callback;
+        return () => {};
+      },
+    } as unknown as PluginServerContext);
+    try {
+      const subscribe = handlers.get(tasksSubscription.name)!;
+      const snapshots: number[] = [];
+      const controller = new AbortController();
+      const input = { agentId: "a" };
+      const ctx = { signal: controller.signal, push: async (tasks: ScheduledTask[]) => { snapshots.push(tasks.length); } };
+      await assert.rejects(subscribe(input, { ...ctx, push: async () => { throw new Error("push failed"); } }));
+      const unsubscribe = await subscribe(input, ctx);
+      const start = gate(), finish = gate();
+      const scoped = { agents: { ref: () => ({ refresh: async () => {
+        start.open();
+        await finish.wait;
+        return { agent: { id: "a", workspaceId: "ws" } };
+      } }) } };
+      const create = () => handlers.get(createTaskRpc.name)!(
+        { ...input, delayOrTime: "0.05s", content: "scoped" }, { paseo: scoped });
+      const pending = create();
+      await start.wait;
+      await archive({ agent: { id: "a" } });
+      finish.open();
+      await assert.rejects(pending, /archived/);
+      assert.deepEqual(snapshots, [0, 0]);
+      snapshots.pop();
+      await create();
+      assert.deepEqual(snapshots, [0, 1]);
+      controller.abort();
+      assert(typeof unsubscribe === "function");
+      unsubscribe();
+      now += 1000;
+      await until(() => f.sent.length === 1);
+      await until(() => f.labels.at(-1)?.[1] === false);
+      assert.deepEqual(snapshots, [0, 1]);
+    } finally {
+      await cleanup();
+      if (previousHome === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = previousHome;
+    }
+  });
+}
+
+main().catch(err => {
+  console.error(err);
+  process.exitCode = 1;
 });

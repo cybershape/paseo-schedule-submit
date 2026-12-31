@@ -1,3 +1,6 @@
+import { useSubscription } from "@getpaseo/plugin/client";
+import { useState } from "react";
+import { tasksSubscription, type ScheduledTask } from "../shared/contracts";
 import type { PluginTheme } from "@getpaseo/plugin";
 import type { TextStyle } from "react-native";
 
@@ -15,4 +18,14 @@ export function inputStyle(colors: ThemeColors): TextStyle {
     paddingHorizontal: 10,
     fontSize: 13,
   };
+}
+
+export function useScheduledTasks(agentId: string) {
+  const [snapshot, setSnapshot] = useState<{ agentId: string; tasks: ScheduledTask[] }>();
+  const { status } = useSubscription(tasksSubscription, { agentId }, (tasks) => {
+    setSnapshot({ agentId, tasks });
+  });
+  const failed = status === "error" || status === "closed";
+  const tasks = status === "live" && snapshot?.agentId === agentId ? snapshot.tasks : undefined;
+  return { tasks, failed };
 }
